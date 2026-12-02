@@ -79,11 +79,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cadsel.config import MODALITY_NAMES, PROJECT_ROOT
-from cadsel.data import patient_level_folds, patient_level_split, split_group
+from cadsel.data import patient_level_folds
 from cadsel.external_datasets import SPECS, get_spec, modality_views as ablation_views
 from cadsel.joint_fusion_data import JointPatientDataset, joint_collate
 from cadsel.fusion_ops import FUSIONS
 from cadsel.joint_fusion_model import TOWERS, JointTwoTowerModel, model_normalizers
+from cadsel.offline_augmentation import INNER_FRACTION, N_FOLDS, SEEDS, OfflineAugmentation, fit_select_split
 from cadsel.train_fusion import score
 from finetune_classifier import compute_classification_class_weights
 from probes import balanced_accuracy
@@ -208,15 +209,13 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     # protocol, selection moves to a select split carved out of train.
     test_samples = val_samples
     if args.inner_val_fraction > 0:
-        train_samples, val_samples = patient_level_split(
-            train_samples, val_fraction=args.inner_val_fraction,
-            seed=args.seed + 1000 + fold_idx, strata_key=spec.strata_key,
+        train_samples, val_samples = fit_select_split(
+            train_samples, test_samples, seed=args.seed, fold=fold_idx,
+            fraction=args.inner_val_fraction, strata_key=spec.strata_key,
         )
-        fit_keys = {split_group(s) for s in train_samples}
-        select_keys = {split_group(s) for s in val_samples}
-        test_keys = {split_group(s) for s in test_samples}
-        assert not (fit_keys & select_keys or fit_keys & test_keys or select_keys & test_keys), \
-            "fit/select/test patient sets overlap"
+    offline_variants = None
+    if args.offline_cache is not None:
+        offline_variants = args.offline_cache.for_fold(fold_idx, train_samples, val_samples, test_samples, mods)
     # Splits are made on every modality, then reduced to this run's, so a
     # single-modality run scores exactly the patients of the full run's folds.
     same_split = test_samples is val_samples
@@ -229,7 +228,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     train_ds = JointPatientDataset(train_samples, task, img_size=args.img_size,
                                     max_frames=args.max_frames, train=True, seed=args.seed,
                                     lesion_crop=args.lesion_crop, bg_remove_prob=args.bg_remove_prob,
-                                    input_variant=args.input_variant, **data_kw)
+                                    input_variant=args.input_variant, offline_variants=offline_variants, **data_kw)
     val_ds = JointPatientDataset(val_samples, task, img_size=args.img_size,
                                   max_frames=args.max_frames, train=False, seed=args.seed,
                                   lesion_crop=args.lesion_crop, bg_remove_prob=args.bg_remove_prob,
@@ -271,7 +270,8 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     use_aux = args.aux_weight > 0 or args.ogm_alpha > 0
     n_params = {"total": sum(p.numel() for p in model.parameters()),
                 "trainable": sum(p.numel() for p in model.parameters() if p.requires_grad)}
-    normalizers = model_normalizers(args.tower_backbones, spec.modality_stats())
+    normalizers = model_normalizers(args.tower_backbones, spec.modality_stats(),
+                                    imagenet_for_modality=offline_variants is not None)
 
     ytr = np.array([
         classes.index(spec.label_of(train_ds.subtype[k], task)) for k in train_ds.patient_keys
@@ -280,6 +280,11 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     if args.loss == "weighted_ce":
         w = compute_classification_class_weights(ytr, n_classes)
         weight_tensor = torch.tensor(w, dtype=torch.float32, device=device)
+    log_prior = None
+    if args.loss == "balanced_softmax":
+        counts = np.bincount(ytr, minlength=n_classes).astype(np.float64)
+        log_prior = torch.tensor(np.log(np.maximum(counts, 1) / counts.sum()), dtype=torch.float32,
+                                 device=device)
 
     if args.backbone_lr is not None and args.backbone_lr != args.lr:
         backbone_params = [p for p in model.backbones.parameters() if p.requires_grad]
@@ -296,6 +301,10 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
         )
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", patience=5, factor=0.5)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    # --lp-epochs (LP-FT): the optimizer already holds the trainable backbone weights; they get
+    # no gradient during the head-only epochs, so AdamW leaves them (and their state) untouched
+    lp_params = [p for p in model.backbones.parameters() if p.requires_grad] if args.lp_epochs else []
+    initial_lrs = [g["lr"] for g in optimizer.param_groups]
 
     best = {"bal": -1.0, "acc": 0.0, "epoch": 0}
     history = []
@@ -303,7 +312,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     resume_path = (ckpt_dir / f"fold{fold_idx}_resume.pt") if ckpt_dir is not None else None
     if resume_path is not None and resume_path.exists():
         rs = torch.load(resume_path, map_location=device, weights_only=False)
-        model.load_state_dict(rs["model_state_dict"])
+        model.load_checkpoint_state(rs["model_state_dict"])
         optimizer.load_state_dict(rs["optimizer_state_dict"])
         scheduler.load_state_dict(rs["scheduler_state_dict"])
         scaler.load_state_dict(rs["scaler_state_dict"])
@@ -312,9 +321,21 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
               f"(best so far: bal={best['bal']:.4f} @ epoch {best['epoch']})", flush=True)
     elif args.warm_start:
         warm_start(model, args, fold_idx)
+    if start_epoch < args.lp_epochs:
+        for p in lp_params:
+            p.requires_grad_(False)
 
     for epoch in range(start_epoch, args.epochs):
         epoch_t0 = time.time()
+        if lp_params and epoch == args.lp_epochs:
+            # fine-tuning stage: unfreeze, and restart the learning rate and its plateau schedule
+            for p in lp_params:
+                p.requires_grad_(True)
+            for g, lr0 in zip(optimizer.param_groups, initial_lrs):
+                g["lr"] = lr0
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", patience=5, factor=0.5)
+            print(f"    fold {fold_idx}: LP-FT unfreezes {sum(p.numel() for p in lp_params):,} backbone "
+                  f"weights at epoch {epoch + 1}", flush=True)
         model.train()
         if args.frozen_towers:
             model.backbones.eval()   # fixed towers: no dropout / BatchNorm updates
@@ -337,7 +358,8 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     loss = main_loss + (args.aux_weight if args.aux_weight > 0 else 1.0) * aux_loss
                 else:
                     logits = model(images_norm, masks_dev)
-                    loss = main_loss = F.cross_entropy(logits, labels, weight=weight_tensor)
+                    loss = main_loss = F.cross_entropy(logits if log_prior is None else logits + log_prior,
+                                                       labels, weight=weight_tensor)
             scaler.scale(loss / args.grad_accum).backward()
             if (step + 1) % args.grad_accum == 0 or step + 1 == len(train_loader):
                 if args.ogm_alpha > 0 and epoch <= OGM_LAST_EPOCH:
@@ -381,7 +403,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
             if ckpt_dir is not None:
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
                 torch.save({
-                    "model_state_dict": model.state_dict(), "task": task,
+                    "model_state_dict": model.checkpoint_state(), "task": task,
                     "backbone": args.backbone, "unfreeze_last_n": args.unfreeze_last_n,
                     "freeze": args.freeze, "fusion": args.fusion,
                     "modality_dropout": args.modality_dropout, "img_size": args.img_size,
@@ -402,14 +424,15 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
 
         if resume_path is not None:
             torch.save({
-                "epoch": epoch + 1, "model_state_dict": model.state_dict(),
+                "epoch": epoch + 1, "model_state_dict": model.checkpoint_state(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": scheduler.state_dict(),
                 "scaler_state_dict": scaler.state_dict(),
                 "best": best, "history": history,
             }, resume_path)
 
-        if args.early_stop_patience > 0 and (epoch + 1) - best["epoch"] >= args.early_stop_patience:
+        # with --lp-epochs, patience counts from the start of fine-tuning at the earliest
+        if args.early_stop_patience > 0 and (epoch + 1) - max(best["epoch"], args.lp_epochs) >= args.early_stop_patience:
             break
 
     # Fold finished cleanly (full budget or early stop, not a crash) -- the
@@ -422,7 +445,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     # necessarily the best one.
     if ckpt_dir is not None:
         ck = torch.load(ckpt_dir / f"fold{fold_idx}_best.pt", map_location=device, weights_only=False)
-        model.load_state_dict(ck["model_state_dict"])
+        model.load_checkpoint_state(ck["model_state_dict"])
     model.eval()
     peak_mem_gb = (round(torch.cuda.max_memory_allocated(device) / 2**30, 2)
                    if device.type == "cuda" else None)
@@ -470,7 +493,8 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return {
-        "fold": fold_idx, "n_train": len(train_ds), "n_val": len(val_ds), "n_test": len(test_ds),
+        "fold": fold_idx, "n_train": len(train_ds.patient_keys), "n_val": len(val_ds), "n_test": len(test_ds),
+        **({"n_train_examples": len(train_ds)} if offline_variants is not None else {}),
         "best": best, "history": history, "ablations": ablation_results,
         "n_params": n_params, "peak_mem_gb": peak_mem_gb,
     }
@@ -485,14 +509,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--modalities", default=None,
                    help="comma-separated subset of the dataset's modalities, e.g. WLE for a CAD-SEL "
                         "single-backbone run; folds are still built on all of them")
-    p.add_argument("--freeze", choices=["none", "partial"], default="partial")
-    p.add_argument("--fusion", choices=["gated", "symmetric", *FUSIONS], default="gated",
-                   help="two-stream fusion operator (cadsel.fusion_ops: concat, mlb, mfb, mfb_res)")
+    p.add_argument("--freeze", choices=["none", "partial", "lora"], default="partial")
+    p.add_argument("--fusion", choices=["gated", "symmetric", "xattn", *FUSIONS], default="gated",
+                   help="two-stream fusion operator (cadsel.fusion_ops: concat, mlb, mfb, mfb_res; "
+                        "xattn: frame-level cross-attention, then the gated fusion)")
     p.add_argument("--film", action="store_true",
                    help="two-tower only: bidirectional FiLM, each stream's per-frame features scaled and "
                         "shifted from the other stream's descriptor before pooling (cadsel.fusion_ops.BiFiLM)")
     p.add_argument("--modality-dropout", type=float, default=0.3)
-    p.add_argument("--loss", choices=["ce", "weighted_ce"], default="weighted_ce")
+    p.add_argument("--loss", choices=["ce", "weighted_ce", "balanced_softmax"], default="weighted_ce",
+                   help="balanced_softmax: unweighted CE on logits + log(train prior), raw logits at test "
+                        "(run tag __bsm)")
     p.add_argument("--max-frames", type=int, default=4)
     p.add_argument("--lesion-crop", action="store_true",
                     help="crop each frame to its lesion box + 10%% context padding before "
@@ -524,7 +551,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--frozen-towers", action="store_true",
                     help="with --warm-start: keep both warm-started backbones fixed; train only the "
                          "attention pools, encoders and fusion head")
+    p.add_argument("--lp-epochs", type=int, default=0,
+                    help="LP-FT (Kumar et al. 2022): train only the head (pools, encoders, fusion) on "
+                         "frozen towers for this many epochs, then unfreeze the --freeze partial/lora "
+                         "weights and restart the learning rate schedule (tag __lpft<N>)")
     p.add_argument("--img-size", type=int, default=224)
+    p.add_argument("--offline-augmentation", type=Path, metavar="CACHE",
+                   help="cache built by 53_two_tower_offline_augment for nested CAD-SEL CV")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight-decay", type=float, default=1e-4,
@@ -603,6 +636,10 @@ def main() -> None:
     if not args.mods or (args.modalities and len(args.mods) != len(args.modalities.split(","))):
         raise SystemExit(f"--modalities {args.modalities!r} must name modalities of {args.spec.name}: "
                          f"{list(args.spec.modalities)}")
+    if args.freeze == "lora" and (args.backbone, args.mods) not in (("gutcore_vitl14", ["WLE"]),
+                                                                    ("usfm_vitb16", ["EUS"])):
+        raise SystemExit("--freeze lora needs --backbone gutcore_vitl14 --modalities WLE "
+                         "or --backbone usfm_vitb16 --modalities EUS")
     if args.external_test_centres and args.dataset != "cadsel":
         raise SystemExit("--external-test-centres is defined for CAD-SEL's centres only")
     if args.input_variant and (args.lesion_crop or args.bg_remove_prob > 0):
@@ -613,20 +650,51 @@ def main() -> None:
         raise SystemExit("--aux-weight, --ogm-alpha and --warm-start are separate strategies; use one")
     if args.ogm_alpha > 0 and args.grad_accum != 1:
         raise SystemExit("--ogm-alpha needs --grad-accum 1")
-    if args.warm_start and (args.external_test_centres or args.paired_only or args.input_variant):
+    # --external-test-centres is allowed: the single-modality runs carry the same __ext- tag, so
+    # warm_start loads towers trained on the same training centres, with the same fit/select split
+    # (made before the modality filter); no held-out-centre patient reaches them (Claude, 2026-11-29)
+    if args.warm_start and (args.paired_only or args.input_variant):
         raise SystemExit("--warm-start needs the single-modality runs' own k-fold splits and inputs")
     if args.align_weight > 0 and (len(args.mods) != 2 or args.aux_weight > 0 or args.ogm_alpha > 0):
         raise SystemExit("--align-weight needs two modalities and no --aux-weight / --ogm-alpha")
+    if args.loss == "balanced_softmax" and (args.align_weight > 0 or args.aux_weight > 0 or args.ogm_alpha > 0):
+        raise SystemExit("--loss balanced_softmax is implemented for the plain loss only")
     if args.film and len(args.mods) != 2:
         raise SystemExit("--film conditions one stream on the other; it needs two modalities")
     if args.frozen_towers and not args.warm_start:
         raise SystemExit("--frozen-towers keeps warm-started towers fixed; add --warm-start")
+    if args.lp_epochs and (args.freeze == "none" or args.frozen_towers or args.warm_start
+                           or not 0 < args.lp_epochs < args.epochs):
+        raise SystemExit("--lp-epochs needs --freeze partial/lora, no --warm-start/--frozen-towers, "
+                         "and fewer epochs than --epochs")
     if args.eus_backbone == args.backbone:
         args.eus_backbone = None
     if args.eus_backbone and (len(args.mods) != 2 or "EUS" not in args.mods):
         raise SystemExit("--eus-backbone needs a two-tower run with an EUS stream (EUS-only: use --backbone)")
     args.tower_backbones = {m: args.eus_backbone if m == "EUS" and args.eus_backbone else args.backbone
                             for m in args.mods}
+    args.offline_cache = None
+    offline_tag = ""
+    if args.offline_augmentation is not None:
+        if (args.dataset != "cadsel" or args.inner_val_fraction != INNER_FRACTION
+                or args.n_splits != N_FOLDS or args.seed not in SEEDS):
+            raise SystemExit("--offline-augmentation needs CAD-SEL, 5 folds, --inner-val-fraction 0.2 "
+                             "and seed 42, 123 or 7")
+        if (args.warm_start or args.paired_only or args.external_test_centres or args.input_variant
+                or args.bg_remove_prob != 0):
+            raise SystemExit("--offline-augmentation is incompatible with warm starts, paired-only filtering, "
+                             "held-out centres, input variants and background removal")
+    samples = args.spec.manifest()
+    if args.offline_augmentation is not None:
+        try:
+            args.offline_cache = OfflineAugmentation(
+                args.offline_augmentation, samples, seed=args.seed, img_size=args.img_size,
+                lesion_crop=args.lesion_crop,
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            raise SystemExit(f"--offline-augmentation: {exc}") from exc
+        offline_tag = (f"__offlineaug{args.offline_cache.recipe}-{args.offline_cache.factor}x-i{args.img_size}-"
+                       f"{args.offline_cache.cache_id[:16]}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -645,6 +713,9 @@ def main() -> None:
         f"{'' if args.batch_size == 8 else f'__bs{args.batch_size}'}"
         f"{'' if args.grad_accum == 1 else f'__ga{args.grad_accum}'}"
         f"{'' if args.inner_val_fraction == 0 else f'__nested{args.inner_val_fraction:g}'}"
+        f"{'__lora-r8-a16' if args.freeze == 'lora' else ''}"
+        f"{'__bsm' if args.loss == 'balanced_softmax' else ''}"
+        f"{'' if args.lp_epochs == 0 else f'__lpft{args.lp_epochs}'}"
         f"{'__paired' if args.paired_only else ''}"
         f"{'' if not args.external_test_centres else '__ext-' + _centre_tag(args.external_test_centres)}"
         f"{'' if args.dataset == 'cadsel' else '__ds-' + args.dataset}"
@@ -657,6 +728,7 @@ def main() -> None:
         f"{'__frozentowers' if args.frozen_towers else ''}"
         f"{'' if args.align_weight == 0 else f'__align{args.align_weight:g}'}"
         f"{'__film' if args.film else ''}"
+        f"{offline_tag}"
         f"{'__keep1' if len(args.mods) == 2 else ''}"
         f"__s{args.seed}"
     )
@@ -665,8 +737,10 @@ def main() -> None:
     if args.warm_start:
         head = run_name
         for tag in ("__warmstart", "__frozentowers", "__keep1", f"__eus-{args.eus_backbone}",
-                    f"__align{args.align_weight:g}", "__film"):
+                    f"__align{args.align_weight:g}", "__film", "__bsm"):
             head = head.replace(tag, "")
+        # a balanced-softmax two-tower starts from the weighted-CE single-modality runs
+        head = head.replace("__loss-balanced_softmax__", "__loss-weighted_ce__")
         # single-modality runs have no fusion step and are named with the default
         head = head.replace(f"__fusion-{args.fusion}__", "__fusion-gated__")
         head, seed_tail = head.rsplit("__s", 1)
@@ -680,10 +754,11 @@ def main() -> None:
             single = json.loads(path.read_text()) if path.exists() else None
             if single is None or single["folds_done"] != single["n_splits"]:
                 raise SystemExit(f"--warm-start: finished single-modality run {name} not found")
+            if single.get("external_test_centres") != args.external_test_centres:
+                raise SystemExit(f"--warm-start: {name} was trained with other held-out centres")
     ckpt_dir = (args.output_dir / run_name) if args.save_checkpoint else None
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    samples = args.spec.manifest()
     if args.paired_only:
         have = {}
         for s in samples:
@@ -752,6 +827,7 @@ def main() -> None:
             "warm_start_from": args.single_runs,
             "eus_backbone": args.eus_backbone, "tower_backbones": args.tower_backbones,
             "frozen_towers": args.frozen_towers, "align_weight": args.align_weight, "film": args.film,
+            "lp_epochs": args.lp_epochs,
             "align": ({"dim": ALIGN_DIM, "temperature": ALIGN_TEMP, "queue": ALIGN_QUEUE}
                       if args.align_weight > 0 else None),
             "batch_size": args.batch_size, "grad_accum": args.grad_accum,
@@ -769,6 +845,13 @@ def main() -> None:
             "folds": fold_results,
             "elapsed_sec": round(sum(f.get("elapsed_sec", 0.0) for f in fold_results), 1),
         }
+        if args.offline_cache is not None:
+            result["offline_augmentation"] = {
+                "recipe": args.offline_cache.recipe,
+                "factor": args.offline_cache.factor,
+                "cache_sha256": args.offline_cache.cache_id,
+                "cnn_normalization": "imagenet",
+            }
         out_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
         return result
 

@@ -100,8 +100,9 @@ class FrameViews(Dataset):
     """Every frame of one modality: the eval view, then ``n_aug`` views under
     34's training augmentation (``JointPatientDataset``'s transforms)."""
 
-    def __init__(self, samples, n_aug: int, img_size: int = 224) -> None:
+    def __init__(self, samples, n_aug: int, img_size: int = 224, *, pad_frac: float | None = 0.1) -> None:
         self.samples, self.n_aug = samples, n_aug
+        self.pad_frac = pad_frac
         self.eval_tf = T.Resize((img_size, img_size))
         self.train_tf = T.Compose([
             T.RandomResizedCrop(img_size, scale=(0.7, 1.0)),
@@ -116,7 +117,9 @@ class FrameViews(Dataset):
     def __getitem__(self, i: int) -> torch.Tensor:
         s = self.samples[i]
         with Image.open(s.image) as im0:
-            im = _lesion_crop(im0.convert("RGB"), s)
+            im = im0.convert("RGB")
+        if self.pad_frac is not None:
+            im = _lesion_crop(im, s, self.pad_frac)
         views = [self.eval_tf(im)]
         for v in range(self.n_aug):
             torch.manual_seed(i * 101 + v)
@@ -167,15 +170,15 @@ def extract(n_aug: int, device: torch.device) -> Path:
 # Heads on cached features
 # ---------------------------------------------------------------------------
 class Features:
-    def __init__(self, path: Path, device: torch.device) -> None:
-        d = np.load(path)
-        self.feats = {m: torch.from_numpy(d[f"{m}_feats"].astype(np.float32)).to(device) for m in BOTH}
-        self.dims = {m: self.feats[m].shape[-1] for m in BOTH}
-        self.n_views = self.feats["WLE"].shape[1]
-        self.frames: dict[str, dict[str, np.ndarray]] = {m: {} for m in BOTH}
-        for m in BOTH:
-            for i, k in enumerate(d[f"{m}_patient"]):
-                self.frames[m].setdefault(str(k), []).append(i)
+    def __init__(self, path: Path, device: torch.device, modalities=BOTH) -> None:
+        self.frames = {m: {} for m in modalities}
+        with np.load(path, allow_pickle=False) as d:
+            self.feats = {m: torch.from_numpy(d[f"{m}_feats"].astype(np.float32)).to(device) for m in modalities}
+            for m in modalities:
+                for i, k in enumerate(d[f"{m}_patient"]):
+                    self.frames[m].setdefault(str(k), []).append(i)
+        self.dims = {m: feat.shape[-1] for m, feat in self.feats.items()}
+        self.n_views = next(iter(self.feats.values())).shape[1]
         self.frames = {m: {k: np.array(v) for k, v in fm.items()} for m, fm in self.frames.items()}
         self.device = device
 

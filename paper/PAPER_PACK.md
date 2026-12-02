@@ -2,6 +2,12 @@
 
 Written for: the CAD-SEL team drafting the research paper. Compiled 2026-10-22 from the experiment outputs in this repository (branch `external-datasets`, commit 8cf29b0 or later).
 
+**Revised 2026-11-21 with Phase 1 batch 2 (§5.8)**: lesion-free retraining, eight EUS fusion strategies, external late fusion and a site-shift analysis.
+
+**Revised 2026-11-11 with the Phase 1 batch 1 cluster runs (§5.7).** Batch 1 overturns two earlier claims. Late fusion's advantage over the two-tower does not survive 3 seeds, and full-frame training matches lesion crops on the binary task.
+
+**Revised 2026-11-07 after a journal-readiness review.** New: clinical baselines and rectal analysis (§5.4–5.6, exp. 49 and 50). Corrected: §1, §3.1, §6.1, §9, §11. The planned reframing is a benchmark of what EUS adds, not a new-model paper; sections not listed still reflect the earlier framing.
+
 Every number here comes from a script output, with its source path given. Numbers that will change when pending runs land are marked **[pending]**. This file has two companions:
 - `LITERATURE_REVIEW.md`: related work, verified citations and the research-gap matrix.
 - `EXPLAINABILITY_INFERENCE.md`: a plot-by-plot interpretation of the explainability figures.
@@ -16,9 +22,11 @@ Across seven tower backbones and three seeds, DINOv3 ViT-S/16 towers perform bes
 - **binary NET vs non-NET:** balanced accuracy 0.774 (3-seed ensemble 0.806, 95% CI 0.769–0.838)
 - **5-way subtype:** 0.455 (ensemble 0.479; the MobileViT-S ensemble reaches 0.509, not significantly different)
 
-Learned end-to-end fusion adds little over WLE alone, and the EUS tower is under-used. On the same folds, late fusion of separately trained WLE and EUS models is never worse than the end-to-end two-tower, and for DINOv3 subtype it is better by +0.105 (95% CI +0.037 to +0.177).
+EUS adds little or nothing within the training hospitals. As 3-seed ensembles on patients with EUS, none of eight ways of adding it beats a separately trained WLE model after correction: end-to-end, symmetric, auxiliary-loss, OGM-GE (two strengths), warm-started, paired-only, and late fusion (§5.8). Its value shows at unseen hospitals instead. WLE-only models lose 0.08–0.14 balanced accuracy at a held-out centre, EUS-only models lose none, and the DINOv3 two-tower beats the WLE model there (Center-3 +0.152, Holm p = 0.016). This is exploratory (104 and 68 patients) but consistent across both backbones and both sites.
 
-Counterfactual inputs show the models rely on lesion pixels: removing the lesion drops every model to chance. But they also depend on a ground-truth lesion crop: on full frames they fall to near chance. On an external ulcerative-colitis dataset (LIMUC), the same pipeline reaches quadratic weighted κ 0.847, which suggests it is competitive outside CAD-SEL.
+Location explains most of the binary task. 454 of the 455 NETs are rectal, so the rule "rectum means NET" scores 0.816, and a logistic model on age, sex, size and location scores 0.826 (AUROC 0.868). That is level with the best image ensemble (0.806, AUROC 0.881). Inside the rectum, where location cannot help, the clinical model is close to chance (AUROC 0.640) while DINOv3 images keep AUROC 0.784. Combining images with clinical data is the best overall result (balanced accuracy 0.851, AUROC 0.914).
+
+Ground-truth boxes are not needed for the binary task: two-towers trained on full frames under the same nested protocol match lesion crops (DINOv3 ensemble 0.811 vs 0.797, AUROC 0.895 vs 0.883). Lesion crops still help on subtype and inside the rectum. On held-out centres, binary AUROC holds (DINOv3 0.886 on Centres 2–6, 0.864 on Center-3), and images still beat the clinical model inside the rectum; subtype does not transfer. LIMUC is a separately retrained task on another disease, not external validation. Models retrained on lesion-free background still reach 0.71 binary over all patients, but inside the rectum they fall to AUROC 0.59 (0.79 with the lesion). The lesion-free signal is mostly location; inside the rectum the images need the lesion.
 
 ---
 
@@ -35,6 +43,9 @@ Source: Xu L, Chen S, Li C, et al. *Sci Data* 2026;13:1007, doi:10.1038/s41597-0
 | Binary | NET (G1 + G2) 455 vs non-NET 186 |
 | Pairing | WLE and EUS frames are linked by patient only, with no frame correspondence |
 | Annotations | YOLO lesion boxes on every frame (used for the lesion crop) |
+| Metadata | `metadata.xlsx`: age, sex, size (cm; "/" for 2 patients), location. How size was measured is not stated in the dataset paper |
+| Location | 522 of 641 rectal (81%). 454 of 455 NETs are rectal; 68 of 186 non-NETs are |
+| EUS availability | Linked to the label: 325/455 NETs (71%) vs 96/186 non-NETs (52%). The flag alone gives balanced accuracy 0.599, and it is an input to the fusion gate |
 | Splits | patient-level only. Patient keys are globally unique pseudonyms (`cadsel/data.py`) |
 
 Sources: `README.md`, `FINDINGS.md` §5b, `experiments/data/patient_centre.csv`.
@@ -56,7 +67,9 @@ Correction for the old report: `report/main.tex` line 101 says "NET_G1 alone is 
   - It falls back to WLE when EUS is absent.
   - `avail` is the two presence flags.
 - **Classifier:** Linear(256→256) → ReLU → Dropout(0.3) → Linear(256→C).
-- **Modality dropout 0.3** in training: a stream is zeroed at random, but never the last one present.
+- **Modality dropout 0.3** in training: a stream is zeroed at random.
+  - In all 42 reported runs, the check against dropping the last stream read the original masks, so both streams were dropped together for 9% of paired training samples.
+  - Fixed in commit 1f2b89c, with identical evaluation output. Retraining under the `__keep1` tag is **[pending]**.
 - **Single-backbone variant** (§6.6): the same code with one modality. The pooled, encoded stream goes straight to the classifier.
 
 ### 3.2 Backbones (towers)
@@ -238,6 +251,227 @@ Seed 42; `comparison.csv`:
 
 The earlier per-modality classifier numbers in `MODELS_TESTED.md` are image-level and non-nested, so they are not comparable.
 
+### 5.4 Clinical baselines: location carries the binary task
+
+Source: `experiments/results/49_clinical_baseline/` (`baselines.csv`, `image_vs_clinical.csv`). Same outer folds as the image models, 3-seed ensembles, logistic regression with C chosen by inner CV.
+
+| Binary, all 641 patients | Bal [95% CI] | AUROC | Sensitivity | Specificity |
+|---|---|---|---|---|
+| Rule: rectum means NET | 0.816 [0.780, 0.848] | 0.816 | 0.998 | 0.634 |
+| Clinical: age, sex, location | 0.813 [0.776, 0.845] | 0.863 | 0.991 | 0.634 |
+| Clinical: age, sex, size, location | 0.826 [0.790, 0.859] | 0.868 | 0.991 | 0.661 |
+| EfficientNet-B0 two-tower | 0.765 [0.727, 0.802] | 0.850 | 0.831 | 0.699 |
+| DINOv3 two-tower | 0.806 [0.769, 0.838] | 0.881 | 0.864 | 0.747 |
+| DINOv3 + clinical (mean of probabilities) | 0.851 | 0.914 | | |
+
+- Clinical vs images: tied for DINOv3 (clinical minus image: balanced accuracy +0.020 [−0.022, +0.060], AUROC −0.014 [−0.052, +0.022]). For EfficientNet-B0 the clinical model is ahead on balanced accuracy (+0.061 [+0.019, +0.103]).
+- Adding DINOv3 to the full clinical model: balanced accuracy +0.026 [+0.000, +0.052], Holm p = 0.32; AUROC +0.047 [+0.021, +0.074], Holm p < 0.001.
+- Without size: balanced accuracy +0.040 [+0.012, +0.067], Holm p = 0.04. This is the safer reading until size provenance is known, because a size from the resected specimen would not be available before diagnosis.
+- Subtype, all patients: clinical 0.466 [0.412, 0.522] vs DINOv3 0.479 [0.424, 0.533]; together 0.504.
+- Gradient boosting agrees with logistic regression (binary 0.835, subtype 0.458).
+- Exp. 01's probe one-hot encoded size, because two "/" values made the column non-numeric. Its 0.805 reproduces as 0.808, and as 0.799 with size numeric. Location alone gave 0.820 there.
+
+### 5.5 Inside the rectum: images work, and EUS only helps when trained separately
+
+Same sources, plus `experiments/results/50_two_tower_subgroups/eus_value.csv`. Rectal lesions are 454 NET and 68 non-NET.
+
+| Rectal lesions, 3-seed ensembles | Binary bal [95% CI] | Binary AUROC | Subtype bal [95% CI] |
+|---|---|---|---|
+| Clinical (age, sex, size, location) | 0.534 [0.505, 0.569] | 0.640 | 0.236 [0.197, 0.278] |
+| EfficientNet-B0 two-tower | 0.650 [0.586, 0.712] | 0.739 | 0.366 [0.287, 0.446] |
+| DINOv3 two-tower | 0.711 [0.648, 0.770] | 0.784 | 0.371 [0.292, 0.450] |
+
+- This is the strongest evidence so far that the images carry information beyond location. Clinical models are not refitted on rectal patients, so AUROC is the fairer comparison.
+- On the 361 rectal patients with EUS, the end-to-end fused view does not beat its own WLE view (DINOv3 ensemble: binary +0.012 [−0.060, +0.080], subtype −0.066 [−0.154, +0.022]).
+- Late fusion of separately trained models does beat the WLE model on subtype: DINOv3 +0.095 [+0.004, +0.196], EfficientNet +0.086 [+0.015, +0.165]. Seed 42 only, no multiplicity correction: **[pending]** set C. On binary the gain is about +0.01 and not significant.
+
+### 5.6 Grade, operating points and net benefit
+
+Source: `experiments/results/50_two_tower_subgroups/` (`merged_net.csv`, `operating_points.csv`, `decision_curve.csv`, `calibration.csv`, `subgroups.csv`). Thresholds are chosen on the other four folds, so unlike §4.5 these are not optimistic.
+
+- **Merging NET G1 and G2** raises the DINOv3 ensemble from 0.479 to 0.599 [0.539, 0.660], against 0.555 for the clinical model. Grade is a pathology measure and may not be visible at all; report both tasks.
+- **At about 95% sensitivity, all patients:** specificity 0.602 (DINOv3), 0.683 (clinical), 0.737 (DINOv3 + clinical).
+- **At about 95% sensitivity, rectal lesions:** specificity 0.338 (DINOv3), 0.132 (clinical). DINOv3 spares 23 of 68 non-NETs while missing 23 of 454 NETs.
+- **Net benefit:** on rectal lesions no model beats treating every lesion as a NET below a threshold of about 0.7. The models only help where unnecessary treatment is weighted heavily, so the clinical case needs care.
+- **Calibration:** class-balanced training under-predicts NET (mean P 0.64 vs prevalence 0.71), so probabilities need recalibrating before use.
+- **Lesion size:** DINOv3 AUROC is 0.80 below 0.5 cm, 0.82 at 0.5–1 cm and 0.96 from 1 cm.
+- **Pooled folds are not external validation:** Centres 2–6 here were trained alongside Center-1 patients (DINOv3 0.754, clinical 0.845).
+
+### 5.7 Phase 1 batch 1: re-baseline, full frames, 3-seed single-modality models, external centres
+
+Source: `experiments/results/51_phase1_comparisons/` (`conditions.csv`, `versus_baseline.csv`, `eus_value.csv`, `image_vs_clinical.csv`, `external.csv`). 64 cluster runs, merged from `cluster-results` at 01d0c84.
+- **Hardware:** 56 runs on A100 80 GB and 8 on RTX 6000 Ada (2 in set A, 6 in set C).
+- **Rescoring:** every run reproduced its recorded fold scores, except three EfficientNet runs off by one borderline patient each (0.0024–0.0055; fp16 training vs fp32 rescoring).
+
+**Re-baseline (set A, dropout fix).** Two-tower, DINOv3 and EfficientNet-B0, 3 seeds. No difference from the original runs is significant.
+
+| 3-seed ensembles | Binary bal [95% CI] | Binary AUROC | Subtype bal [95% CI] |
+|---|---|---|---|
+| DINOv3, all patients | 0.797 [0.760, 0.833] | 0.883 | 0.508 [0.449, 0.563] |
+| DINOv3, rectal lesions | 0.699 [0.638, 0.760] | 0.792 | 0.424 [0.338, 0.507] |
+| EfficientNet-B0, all patients | 0.756 [0.718, 0.793] | 0.850 | 0.485 [0.429, 0.540] |
+
+**Full frames (set B) vs lesion crops (set A):**
+- **Binary, all patients:** DINOv3 0.811 vs 0.797 (AUROC 0.895 vs 0.883); EfficientNet 0.775 vs 0.756. Both differences are within noise.
+- **Rectum:** DINOv3 0.634 vs 0.699 (−0.065 [−0.135, +0.004]), while AUROC is similar (0.780 vs 0.792).
+- **Subtype:** lower with full frames (DINOv3 0.479 vs 0.508; EfficientNet 0.430 vs 0.485), not significant.
+- **Reading:** boxes are not needed for binary. Full-frame context seems to carry location, which helps overall but not within the rectum.
+
+**What EUS adds**, re-baseline views and separately trained models, all 3 seeds, patients with EUS:
+
+| | Binary DINOv3 | Binary EfficientNet | Subtype DINOv3 | Subtype EfficientNet |
+|---|---|---|---|---|
+| Two-tower fused − its WLE view | −0.004 | +0.011 | −0.002 | **+0.055 [+0.017, +0.098]** |
+| Late fusion of separate models − WLE model | −0.030 | +0.019 | −0.004 | −0.004 |
+| Separate EUS model − WLE model | **−0.084** | −0.033 | −0.085 | **−0.102** |
+
+- Inside the rectum the pattern is the same: no reliable EUS gain. EfficientNet subtype is borderline (fused +0.055, p = 0.054; late +0.065, p = 0.076).
+- **Correction to §5.2 and §5.5:** late fusion's advantage was a seed-42 effect. As 3-seed ensembles, late fusion of separate models ties the re-baseline (DINOv3 subtype −0.016 on patients with EUS, −0.017 on rectal patients with EUS).
+
+**Images vs clinical data** (re-baseline ensembles; clinical = age, sex, size, location):
+- **All patients, binary:** AUROC DINOv3 0.883, clinical 0.868, together **0.924** (+0.057 [+0.029, +0.086], Holm p < 0.001). Balanced accuracy 0.855 vs 0.826 (Holm p = 0.078).
+- **Rectum, binary:** AUROC 0.792 vs 0.640; together 0.804 (+0.165 [+0.094, +0.237]).
+- **Subtype, all patients:** together 0.541 vs clinical 0.466 (Holm p = 0.032). Rectum: images 0.424 vs clinical 0.235.
+
+**External centres** (sets D1, D2; one held-out set per seed, 3-seed ensembles; clinical model refitted on the training centres):
+
+| Binary | n | DINOv3 bal / AUROC | Clinical bal / AUROC | Together bal / AUROC | DINOv3 rectal AUROC | Clinical rectal AUROC |
+|---|---|---|---|---|---|---|
+| Centres 2–6 held out | 104 | 0.749 / 0.886 | 0.839 / 0.910 | 0.826 / 0.948 | 0.823 | 0.696 |
+| Center-3 held out | 68 | 0.768 / 0.864 | 0.842 / 0.883 | 0.876 / 0.922 | 0.752 | 0.629 |
+
+- Binary AUROC transfers; balanced accuracy drops, consistent with a threshold or calibration shift.
+- EfficientNet transfers worse (0.671 and 0.629).
+- **External subtype collapses** (DINOv3 0.34 and 0.23, with seed 42 at 0.50 and 0.41 alone). These test sets have 1–6 patients in each minority class and Center-3 shows a known domain shift, so external subtype numbers should not be headlined.
+
+### 5.8 Phase 1 batch 2: lesion-free retraining, fusion strategies, paired-only, external late fusion
+
+Source: `experiments/results/51_phase1_comparisons/` (`versus_baseline.csv`, `fusion_vs_wle.csv`, `site_shift.csv`, `conditions.csv`). 144 cluster runs merged at 26f5645. Rescoring reproduced every recorded fold score (max difference 0.0000).
+
+**Lesion-free retraining (set E)**, 3-seed ensembles, binary balanced accuracy (AUROC):
+
+| | All patients | Rectal lesions |
+|---|---|---|
+| Re-baseline, DINOv3 (lesion crop) | 0.797 (0.883) | 0.699 (0.792) |
+| Trained and tested on lesion-free strips | 0.710 (0.775) | 0.563 (0.585) |
+| Trained and tested on box outlines only | 0.674 (0.747) | 0.560 (0.618) |
+| Re-baseline, EfficientNet-B0 | 0.756 (0.850) | 0.605 (0.744) |
+| Lesion-free strips | 0.706 (0.748) | 0.536 (0.551) |
+| Box outlines only | 0.680 (0.723) | 0.558 (0.554) |
+
+- **Subtype**, DINOv3: lesion-free 0.338 and box-only 0.353, vs 0.508. Inside the rectum, lesion-free falls to 0.223 (chance 0.20).
+- **Reading:** without the lesion, the models still learn a lot overall, consistent with background revealing anatomical location ("rectum means NET" alone scores 0.816). Inside the rectum, lesion-free inputs carry little signal and box geometry a little (lesion size). The rectal image signal comes from the lesion.
+
+**Fusion strategies (set F) and paired-only training (set G)**, against the separately trained WLE model on the 421 patients with EUS. Paired bootstrap, Holm over the 8 strategies:
+
+| | Binary DINOv3 | Binary EfficientNet | Subtype DINOv3 | Subtype EfficientNet |
+|---|---|---|---|---|
+| WLE model (reference) | 0.801 / AUROC 0.856 | 0.747 / 0.815 | 0.519 | 0.505 |
+| End-to-end two-tower (re-baseline) | −0.021 / +0.007 | +0.018 / +0.024 | +0.011 | −0.004 |
+| Symmetric fusion | −0.029 / +0.010 | +0.018 / **+0.040** | −0.013 | +0.005 |
+| Auxiliary per-tower loss | −0.023 / +0.019 | +0.009 / +0.025 | −0.025 | −0.078 |
+| OGM-GE α 0.1 | −0.015 / +0.009 | +0.020 / +0.007 | −0.050 | −0.017 |
+| OGM-GE α 0.8 | −0.022 / +0.012 | +0.010 / +0.009 | +0.016 | −0.047 |
+| Warm start from single-modality towers | −0.007 / **+0.028** | +0.029 / +0.031 | +0.017 | −0.038 |
+| Trained on patients with EUS only | −0.044 / −0.005 | +0.014 / +0.009 | −0.042 | −0.073 |
+| Late fusion of separate models | −0.030 / +0.005 | +0.019 / **+0.037** | −0.004 | −0.004 |
+
+- Cells give the balanced-accuracy difference, then the AUROC difference for binary.
+- **No difference survives Holm correction.** The three bold ones have 95% CIs excluding zero before correction (Holm p 0.22–0.24).
+- Binary AUROC differences are mostly small and positive: EUS may help ranking a little, but never balanced accuracy.
+- Inside the rectum the conclusion is the same; nothing survives correction.
+- **Against the re-baseline:** no strategy differs significantly after Holm. Warm start is best on binary (+0.021 for both backbones; DINOv3 AUROC 0.897 vs 0.883).
+- **Paired-only training** does not beat the re-baseline (DINOv3 binary 0.757 vs 0.782 on the same patients), so the label-linked EUS availability is not inflating results.
+
+**Robustness to an unseen centre (sets D and H)**, binary, 3-seed ensembles, balanced accuracy on held-out patients. Columns: scored by the pooled-CV model (centre seen in training) → scored by the model trained without that centre.
+
+| | Centres 2–6 (n = 104) | Center-3 (n = 68) |
+|---|---|---|
+| WLE model, DINOv3 | 0.760 → 0.676 (−0.084) | 0.756 → 0.617 (−0.139 [−0.245, −0.021]) |
+| WLE model, EfficientNet | 0.737 → 0.619 (−0.117 [−0.218, −0.011]) | 0.718 → 0.577 (−0.141) |
+| EUS model, DINOv3 | 0.679 → 0.717 (+0.037) | 0.620 → 0.614 (−0.006) |
+| EUS model, EfficientNet | 0.663 → 0.638 (−0.025) | 0.658 → 0.705 (+0.046) |
+| Two-tower minus WLE model at the unseen centre, DINOv3 | +0.072 [+0.009, +0.130] (Holm 0.072) | **+0.152 [+0.043, +0.245] (Holm 0.016)** |
+| Two-tower minus WLE model, EfficientNet | +0.052 | +0.053 |
+
+- **WLE models lose 0.08–0.14 balanced accuracy at an unseen centre; EUS models lose none.** AUROC moves much less for WLE, so mainly the decision threshold fails to transfer.
+- A plausible mechanism, not tested here: the dataset paper reports one EUS system (Olympus EU-ME2, 12 MHz miniprobe) at every centre, but two white-light colonoscope families (Fujifilm, Olympus).
+- **Exploratory:** both directions are consistent across 2 backbones × 2 held-out sets, but after Holm across the four, the individual WLE drops reach only p ≈ 0.11.
+
+### 5.9 Candidate final models: images combined with clinical data
+
+Source: `experiments/results/52_final_model/` (`performance.csv`, `operating_points.csv`, `decision_curve.csv`, `calibration.csv`).
+
+**Method.** Each image candidate is combined with the clinical variables two ways:
+- the mean of the two probabilities;
+- a logistic model on the image log-probabilities plus the clinical variables, **cross-fitted at the outer-fold level**: each test fold is predicted by a model fitted on the other folds' out-of-fold predictions. The image models behind those predictions saw the test fold's patients, but the combiner learns only a handful of weights.
+
+Clinical variables are used with and without size; the conclusions do not change.
+
+| Binary, 3-seed ensembles, clinical without size | All: bal / AUROC | Rectal: bal / AUROC |
+|---|---|---|
+| Clinical model alone | 0.813 / 0.863 | 0.497 / 0.629 |
+| Re-baseline DINOv3 (lesion crop), image only | 0.797 / 0.883 | 0.699 / 0.792 |
+| Full-frame DINOv3 (no boxes), image only | 0.811 / 0.895 | 0.634 / 0.780 |
+| Full-frame DINOv3 + clinical, stacked | 0.849 / 0.919 | 0.650 / 0.780 |
+| **Warm-start DINOv3 + clinical, stacked** | **0.873 / 0.926** | **0.711 / 0.803** |
+
+- **Warm-start DINOv3 + clinical minus clinical:** AUROC +0.064 [+0.035, +0.094] overall and +0.174 [+0.097, +0.250] rectal (Holm p < 0.001). With size included: 0.874 / 0.926.
+- **Operating point** (threshold for 95% sensitivity chosen on the other folds), warm-start DINOv3 + clinical vs the clinical model:
+  - overall specificity 0.806 vs 0.661 (36 vs 63 false alarms of 186 non-NETs)
+  - rectal specificity 0.471 vs 0.088 (36 vs 62 of 68)
+  - NETs missed about the same (25 vs 21 of 455)
+- **Net benefit** (recalibrated): above treating every lesion as a NET from a threshold of 0.5 upward on rectal lesions, and above the clinical model from 0.5 overall.
+- **Subtype** (DINOv3 ensembles, clinical without size):
+  - overall, the best is warm start + clinical stacked at 0.519 (clinical 0.410)
+  - on rectal lesions, the image model alone is best (lesion crop 0.424; clinical 0.197); adding clinical variables there lowers balanced accuracy
+- **Final-model choice shelved (2026-11-21)** until the ultrasound-tower and new dual-modal experiments are in. The candidates were:
+  - binary: warm-start DINOv3 two-tower + clinical variables, stacked
+  - subtype: the lesion-crop re-baseline (image only)
+  - full-frame + clinical as the no-box alternative (0.849 / 0.919)
+
+### 5.10 Ultrasound-pretrained EUS encoders
+
+Source: `experiments/results/51_phase1_comparisons/` (`eus_towers.csv`, `eus_late_fusion.csv`).
+
+**Setup.** EUS-only models (same nested protocol, folds, lesion crops and training recipe as the DINOv3 and EfficientNet EUS models; partial fine-tuning, last 4 blocks) with three encoders pretrained on ultrasound:
+- **USF-MAE:** ViT-B/16, masked autoencoder on 370K ultrasound images (MIT licence)
+- **USFM:** BEiT-style ViT-B/16 on 2M ultrasound images (CC BY-NC 4.0)
+- **TinyUSFM:** small ViT, 5.5M parameters (Apache-2.0)
+
+Run on the laptop GPU (RTX 5060, 8 GB); the DINOv3 and EfficientNet EUS models at seeds 123 and 7 ran on the cluster. Rescoring reproduced every recorded fold score exactly.
+
+| EUS-only, 3-seed ensembles, 421 patients with EUS | Binary bal / AUROC | Subtype bal | Rectal binary bal / AUROC |
+|---|---|---|---|
+| DINOv3 ViT-S/16 (current) | 0.718 / 0.748 | 0.433 | 0.608 / 0.599 |
+| EfficientNet-B0 | 0.713 / 0.780 | 0.402 | 0.621 / 0.710 |
+| **USF-MAE** | **0.774 / 0.837** | 0.477 | **0.702** / 0.749 |
+| **USFM** | **0.776 / 0.844** | **0.496** | 0.682 / **0.765** |
+| TinyUSFM | 0.707 / 0.740 | 0.400 | 0.579 / 0.646 |
+
+- **Against the DINOv3 EUS model** (paired bootstrap, Holm over the 4 other encoders):
+  - binary AUROC: USFM +0.097 [+0.038, +0.157], USF-MAE +0.090 [+0.040, +0.145] (both Holm p < 0.001)
+  - binary balanced accuracy: about +0.06 for both, CIs just above zero but Holm p 0.09
+  - rectal binary AUROC: USFM +0.167, USF-MAE +0.151 (Holm p 0.032)
+  - subtype: USFM +0.062 [−0.014, +0.138], not significant
+  - TinyUSFM is no better than DINOv3
+- **The EUS tower was under-powered by its encoder, not only by training.** Ultrasound pretraining lifts EUS-alone AUROC from about 0.75 to 0.84, which is close to the WLE model's 0.856 on the same patients.
+
+**Does EUS now add to WLE?** The DINOv3 WLE model averaged with each EUS model, on the 421 patients with EUS (`eus_late_fusion.csv`; Holm over the 6 combinations of a panel):
+
+| Binary, 3-seed ensembles | Patients with EUS: bal / AUROC | Minus WLE model: AUROC | Rectal with EUS: AUROC | Minus WLE model: AUROC |
+|---|---|---|---|---|
+| WLE model (DINOv3) | 0.801 / 0.856 | | 0.726 | |
+| Two-tower warm start (DINOv3 both towers) | 0.796 / 0.883 | +0.028, Holm 0.12 | 0.784 | +0.058, Holm 0.16 |
+| WLE + DINOv3 EUS model, averaged | 0.772 / 0.860 | +0.005 | 0.747 | +0.021 |
+| **WLE + USF-MAE EUS model, averaged** | 0.814 / **0.908** | **+0.053 [+0.016, +0.094], Holm 0.020** | **0.839** | **+0.112 [+0.028, +0.212], Holm 0.035** |
+| **WLE + USFM EUS model, averaged** | **0.822** / 0.900 | **+0.045 [+0.014, +0.080], Holm 0.012** | 0.822 | **+0.096 [+0.030, +0.173], Holm < 0.001** |
+
+- **First result in this project where adding EUS beats WLE alone after correction,** on AUROC, overall and on rectal lesions. Balanced accuracy at the default threshold moves by +0.01 to +0.02 (not significant), so the gain is in ranking, not yet at the argmax cut-off.
+- **Subtype:** no combination beats the WLE model after Holm (best: WLE + USFM +0.036 [−0.023, +0.097] overall; +0.076 [−0.010, +0.172] rectal).
+- **Caveats:** exploratory (the encoders were chosen after the earlier results); averaging needs no fitting, so there is no selection leakage; laptop vs cluster hardware differs between the encoders.
+- **Implication for the model:** the two-tower should be rebuilt with an ultrasound EUS tower (mixed towers); the averaged pair is the bar it has to clear.
+
 ---
 
 ## 6. Does the model look at the lesion? (explainability and causal checks)
@@ -253,9 +487,13 @@ Full interpretation: `EXPLAINABILITY_INFERENCE.md`.
 | DINOv3 subtype | 0.450 | 0.317 | 0.213 | 0.215 | 0.214 |
 | ResNet-50 subtype | 0.429 | 0.234 | 0.191 | 0.209 | 0.255 |
 
-- Removing the lesion, or keeping only its box geometry, drops every model to chance (0.5 / 0.2). The predictions come from lesion pixels, not context or box shape.
-  - Caveat: box geometry alone scores 0.66 binary / 0.35 subtype with a simple classifier (`FINDINGS.md`). The trained towers don't exploit it; the exception is ResNet-50 subtype, which retains 24% on the box outline.
-- **Full frames also fail.** Every model needs the ground-truth lesion crop. That makes this an oracle-box result, not a deployable one (§9).
+- Removing the lesion, or keeping only its box geometry, drops every lesion-crop model to chance (0.5 / 0.2). **This does not show that predictions come from lesion pixels.**
+  - The same models also fall to near chance on full frames, which do contain the lesion. All of these inputs are unlike the crops the models trained on, so the collapse cannot separate "needs the lesion" from "fails on unfamiliar input". `FINDINGS.md` §15.8.1 flagged this.
+  - Models *retrained* on lesion-free patches kept 68–95% of full-image accuracy (exp. 03). A full-frame-trained two-tower (EfficientNet, seed 42, non-nested) kept 0.627 on lesion-free patches and fell to 0.494 on box outlines.
+  - Background mucosa reveals anatomical location, which §5.4 shows is highly predictive. Batch 2 confirms it (§5.8): lesion-free retraining keeps 71% of the binary margin over chance overall, but only 32% inside the rectum.
+  - Box geometry alone scores 0.66 binary / 0.35 subtype with a simple classifier (`FINDINGS.md`).
+  - Retrained under the nested protocol (§5.8): models trained on lesion-free strips or box outlines reach rectal AUROC 0.59 and 0.62, against 0.79 with the lesion. Inside the rectum, the prediction needs lesion pixels.
+- **Full frames do not show that boxes are needed, and nested full-frame training confirms it for binary** (§5.7: DINOv3 0.811 vs 0.797 with crops). Lesion crops still help on subtype and inside the rectum.
 
 ### 6.2 Saliency
 
@@ -279,6 +517,15 @@ Source: `experiments/results/43_two_tower_explain/summary.csv`, figure `plots/tw
 - **Training curves** (`plots/two_tower_loss/`, `experiments/results/48_two_tower_curves/training_summary.csv`): over 210 folds, the kept checkpoint is at a median epoch of 17 (IQR 10–24), and folds trained a median of 37 epochs. Training loss falls to about 0.2 while select-split loss stays flat or rises after epochs 10–20: classic small-data overfitting, so early checkpoint selection matters.
   - Training loss is class-weighted CE and select loss is plain CE; compare trends, not the gap between them.
 - **Compute:** a laptop RTX 5060 (8 GB; 34 runs) and NVIDIA A100 80 GB (cluster; 8 seed runs and the variant runs). Peak memory is ≤5.2 GB per run. Total training wall time is about 47 GPU-hours.
+- **Phase 1 hardware (cluster, SLURM):**
+  - Batch 1: 64 runs, 56 on A100 80 GB and 8 on RTX 6000 Ada (2 in set A, 6 in set C), one run per GPU job.
+  - Batch 2: 120 runs, 109 on RTX 6000 Ada and 11 on A100 (E1 8, E2 3).
+    - Set E ran one run per GPU job.
+    - At the cluster admin's request, most of F2, G, H, F1 and F3 trained 4 runs per GPU concurrently, each its own process and seed, packed job 14494.
+  - OGM-GE reruns: 24 runs, packed 4 per GPU on RTX 6000 Ada.
+  - Resumes: one run resumed across two allocations (aux-loss EfficientNet subtype s123, from fold 0 epoch 43); every other run trained in one allocation.
+  - Rescoring by 41 reproduced the recorded fold scores exactly for all of batch 2 and the reruns. Batch 1 matched too, except three EfficientNet runs off by one borderline patient each.
+  - Old-code OGM-GE runs (`__ogm0.*`) stay on the cluster and are excluded. One completed before the crash fix but is still excluded.
 - **Cross-machine check:** the DINOv3 binary seed-42 run was re-trained on the cluster (A100, torch 2.3.1 / transformers 4.57.6) and compared with the laptop (RTX 5060, torch 2.11 / transformers 5.15).
   - Fold assignment, labels and patient order are identical.
   - Fused balanced accuracy is 0.793 vs 0.773 (within one fold SD of 0.04). Per-patient probability correlation is 0.81, and predicted classes agree 87%.
@@ -320,7 +567,7 @@ Research finding: no public dataset pairs WLE with EUS, so CAD-SEL is unique. Th
 | CAD-SEL | WLE+EUS two-tower | 641 patients | binary / subtype | 0.774 / 0.449 (DINOv3) | done |
 | LIMUC (Zenodo 5827695, CC BY) | WL single-backbone | 11,276 images, 564 patients | Mayo 0–3 | DINOv3 bal 0.713 [0.702, 0.723], **QWK 0.847**, AUROC 0.922; EfficientNet bal 0.699, QWK 0.810 | done |
 | LIMUC | WL single-backbone | same | remission (Mayo 0–1 vs 2–3) | DINOv3 bal 0.923 [0.917, 0.929], AUROC 0.978; EfficientNet 0.917 | done |
-| REAL-colon (figshare 22202866, CC BY) | WL single-backbone, lesion crop | 112 polyps, 44 videos, 4 studies | neoplastic vs hyperplastic | — | **[pending]**: 22/44 videos cached; 2 runs after the user's go-ahead |
+| REAL-colon (figshare 22202866, CC BY) | WL single-backbone, lesion crop | 112 polyps, 44 videos, 4 studies | neoplastic vs hyperplastic | — | **[pending]**: all 44 videos cached and `--check` matches (2026-11-07); 2 runs not launched, low priority, supplement only |
 | CPC-Paired | WL+NBI two-tower | about 420 pairs | adenoma vs hyperplastic | — | **[pending]**: download host unverified |
 | PIBAdb (IIS Galicia Sur biobank) | WL+NBI two-tower | 1,176 polyps | neoplastic vs hyperplastic, subtype | — | **[pending]**: access request (drafts prepared) |
 | PICCOLO (Basque Biobank) | WL+NBI two-tower | 76 lesions, 40 patients | neoplastic vs hyperplastic | — | **[pending]**: access request |
@@ -334,7 +581,7 @@ Caveats:
 
 ## 9. Limitations (state these in the paper)
 
-1. **Oracle lesion boxes.** Inputs are cropped with ground-truth boxes at test time. On full frames, the lesion-crop models fall to near chance (binary 0.52–0.57). A deployable system needs a detector in front, or full-frame training; the full-frame cluster runs are approved in the plan but not launched.
+1. **Oracle lesion boxes (binary: resolved).** Lesion-crop inputs use ground-truth boxes at test time. Full-frame models trained under the same protocol match them on binary (§5.7), so the binary result does not depend on boxes. Subtype and rectal results are still better with crops.
 2. **No untouched hold-out set.** Freeze policy, LR, modality dropout and lesion crop were tuned on the same 641 patients, before the nested protocol. The nested CV removes checkpoint-selection leakage, not design-choice leakage. The backbones for seeds 123/7 were originally chosen on seed-42 outer-fold scores; all 7 are now complete at 3 seeds, which removes that particular bias.
 3. **Single-centre dominance.** 537 of 641 patients are from Center-1, so the results say little about other hospitals. An external-centre split is possible (`--external-test-centres`, Centres 2–6 = 104 patients) but not yet run.
 4. **Class imbalance.** Leiomyoma has 24 patients and NET G2 has 44, so minority-class CIs are wide. NET G2 recall is about 0.09.
@@ -342,6 +589,14 @@ Caveats:
 6. **Whole-dataset normalisation stats** for the CNN towers (`MODALITY_STATS`): a minor, non-label leak of the pixel distribution.
 7. **Saliency is supporting evidence only.** The causal claim rests on the counterfactual gate (§6.1).
 8. **Mixed hardware.** 34 of the 42 ablation runs were trained on the laptop and 8 on the cluster. The cross-machine check (§7) shows the difference is within seed noise.
+9. **Location confounds the binary task.** Almost all NETs are rectal, so all-patient scores mostly reflect location (§5.4). Report rectal results alongside them.
+10. **Size provenance is unknown.** If size comes from the resected specimen, it cannot be used before diagnosis. `clinical_no_size` is reported for that reason.
+11. **EUS availability depends on the label** and feeds the gate. The effect looks small: within a class, mean P(NET) moves by at most 0.05 between patients with and without EUS. A run with the flag removed is planned.
+12. **Modality-dropout bug** in all 42 reported runs (§3.1).
+13. **Selection bias.** Only histologically confirmed, resected lesions with good-quality images are included, and every image contains a lesion.
+14. **No clinician comparison.** Comparable SEL papers report one.
+15. **Packed, mixed-hardware training.** Batch 2 trained mostly on RTX 6000 Ada, many runs 4 per GPU concurrently (§7). Every run is its own process and seed and rescoring reproduced every recorded score, but the hardware differs between batches.
+16. **Small external sets.** Held-out centres give 104 and 68 patients with 1–6 patients in each minority subtype class, so external subtype results are not interpretable and the site-shift finding is exploratory.
 
 ---
 
@@ -372,21 +627,45 @@ Caveats:
 |---|---|---|
 | DINOv3 towers give the best binary performance | 3-seed mean 0.774, ensemble 0.806; significantly beats ResNet-50 / ConvNeXt ensembles | moderate: top-4 differences are within noise |
 | Self-supervised DINOv3 also leads on subtype on average | 3-seed mean 0.455; but the MobileViT ensemble is 0.509 (n.s.) | weak |
-| Learned WLE+EUS fusion adds little over WLE | Fused − WLE ≤ 0.02 on average; on paired subtype, fused < WLE-only for DINOv3 | strong |
+| Learned WLE+EUS fusion adds little over WLE | Fused − WLE ≤ 0.02 on average; on paired subtype, fused < WLE-only for DINOv3; also true inside the rectum | strong |
+| Location explains most of the binary task | "Rectum means NET" 0.816; clinical model 0.826 vs best image ensemble 0.806 | strong; check size provenance |
+| Images add information beyond location | Rectal AUROC 0.784 vs clinical 0.640; images + clinical AUROC 0.914 vs 0.868 overall | strong on AUROC; balanced-accuracy gain is not significant after Holm with size included |
+| EUS adds subtype value when trained separately | Rectal late fusion +0.09 at seed 42; as 3-seed ensembles it ties the WLE model | **not confirmed** (§5.7) |
+| EUS adds accuracy within the training hospitals | 8 fusion strategies × 2 backbones × 2 tasks vs a separate WLE model, 3 seeds: none significant after Holm; small binary AUROC gains (+0.01 to +0.04) | strong for "little or nothing" |
+| Binary result transfers to unseen centres | AUROC 0.886 (Centres 2–6), 0.864 (Center-3); images beat clinical inside the rectum there | moderate: 104 and 68 patients |
+| EUS makes the model robust to unseen centres | WLE models drop 0.08–0.14 balanced accuracy at held-out centres, EUS models do not; two-tower beats WLE model at Center-3 (+0.152, Holm 0.016) | exploratory: consistent across 2 backbones and 2 sites, small external sets; EUS equipment was identical across centres, white-light scopes were not |
+| No training strategy fixes the under-used EUS tower | Aux loss, OGM-GE (α 0.1, 0.8), warm start, symmetric fusion: none beats the re-baseline after Holm; warm start best (binary +0.021) | strong |
 | The EUS tower is under-used by end-to-end training | Dedicated EUS model ≫ the two-tower EUS view; late fusion ≥ two-tower | strong at seed 42; confirm at 3 seeds |
-| Late fusion of separate towers beats end-to-end fusion on subtype | DINOv3 +0.105 [+0.037, +0.177]; EfficientNet ≈ 0 | moderate (one seed, one backbone significant) |
-| Predictions rely on lesion pixels | Counterfactual gate: lesion removed → chance | strong |
-| The result needs ground-truth lesion boxes | Full frame → near chance | strong; the main deployment caveat |
+| Late fusion of separate towers beats end-to-end fusion on subtype | Seed 42: DINOv3 +0.105 [+0.037, +0.177]; 3-seed ensembles vs the re-baseline: −0.016 | **withdrawn**: a seed-42 effect |
+| Predictions rely on lesion pixels | Retrained lesion-free models: 0.71 binary overall (location context), rectal AUROC 0.59 vs 0.79 with the lesion | **established inside the rectum**; overall performance partly reflects location context |
+| The result needs ground-truth lesion boxes | Nested full-frame two-tower matches crops on binary (0.811 vs 0.797) | **refuted for binary**; crops still help subtype and the rectum |
 | No centre shortcut in the DINOv3 embedding | Centre 5-NN bal 0.52 | moderate (Center-1 dominates) |
-| The pipeline transfers to another dataset | LIMUC QWK 0.847, remission bal 0.923 | moderate (different task) |
+| The pipeline runs on another dataset | LIMUC QWK 0.847, remission bal 0.923 | weak: retrained on a different disease with one modality, so not external validation and no test of fusion |
 
 ---
 
-## 12. Open items before submission
+## 12. Open items before submission (updated 2026-11-17)
 
-1. REAL-colon runs. The data is downloading; then 2 runs need approval in the cluster session.
-2. Access requests for PIBAdb, PICCOLO and CPC-Paired. Drafts are in the session scratchpad; the user sends them.
-3. Optional, cheap, high-value:
-   - seeds 123/7 for the 8 CAD-SEL single-modality runs, to confirm §5.2
-   - the approved-but-unlaunched follow-ups: full-frame training (removes the oracle-box caveat), the external-centre split, symmetric fusion, DINOv3 ViT-B/L
-4. Update `report/main.tex` and the review deck, which still quote the old non-nested 0.81 / 0.54.
+**Done:** batches 1 and 2 (208 runs plus 24 OGM-GE reruns), analysed in §5.7–§5.8. No cluster jobs running.
+
+**Needed for any reputable journal (compute and analysis):**
+1. Lock the final model and primary endpoint before the final analysis, and commit the analysis plan. Proposed: full-frame DINOv3 two-tower plus clinical variables; primary endpoint binary AUROC of images + clinical vs clinical alone, on all patients and on rectal lesions.
+2. Fit the image + clinical combination inside the training folds (stacking) instead of an equal average, and report it on the external centres.
+3. Redo the clinical-utility analysis (§5.6) on the final model: recalibration, cross-fitted operating points, decision curves, subgroups (centre, size, sex, age), internal and external.
+4. Uncertainty covering both seeds and patients; Holm over the pre-specified family only.
+5. Rescore with all frames instead of 4 sampled with replacement (one GPU scoring job).
+6. Error analysis: the patients every model gets wrong, NET G2 (recall about 0.09), the grade-merged task.
+7. Table 1: cohort characteristics by class (age, sex, size, location, centre, EUS availability).
+
+**Raises the paper a tier:**
+8. Reader study: 2–4 endoscopists, 100–150 stratified cases, WLE then WLE + EUS, then with the model's output.
+9. Ask the CAD-SEL authors how Size was measured. If it comes from the resected specimen, the clinical model must drop it.
+10. Domain-specific backbones (an endoscopy or ultrasound foundation model), or a stated argument for DINOv3.
+11. A second paired-modality dataset (WL + NBI), only if an access request succeeds.
+
+**Writing and release:**
+12. Manuscript in the target journal's format; final figure set (study flow, architecture, image vs clinical vs combined, EUS value forest plot, full frame vs crop, calibration and decision curves, external centres).
+13. Literature update: multimodal imbalance (OGM-GE, Gradient Blending, unimodal ensembles), the ESGE 2022 SEL guideline, rectal NET management, endoscopy foundation models.
+14. Reporting checklist: TRIPOD+AI, or CLAIM 2024 for an imaging venue; STARD-AI if the reader study is added.
+15. Release: tagged code, fold assignments, out-of-fold predictions, model card, Zenodo DOI; weights public or on request.
+16. Housekeeping: `report/main.tex` and the review deck still quote the old non-nested 0.81 / 0.54; LIMUC and REAL-colon to a supplement or dropped.

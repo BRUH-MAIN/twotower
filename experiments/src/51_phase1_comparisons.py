@@ -79,17 +79,37 @@ CONDITIONS = {
     "ogm0.8": r"__lesioncrop__nested0\.2__ogmge0\.8__keep1$",     # non-finite-gradient fix; ignored
     "warm_start": r"__lesioncrop__nested0\.2__warmstart__keep1$",
     "paired_only": r"__lesioncrop__nested0\.2__paired__keep1$",
+    "gutcore_wle_lora": (
+        r"^freeze-lora__fusion-gated__.*__lesioncrop__nested0\.2__lora-r8-a16__mod-WLE$"),
+    # rank-8 LoRA on the USFM EUS tower (34 --freeze lora, Claude 2026-11-29)
+    "eus_model_lora": r"^freeze-lora__fusion-gated__.*__lesioncrop__nested0\.2__lora-r8-a16__mod-EUS$",
+    "wle_model_lpft10": r"^freeze-partial__fusion-gated__.*__lesioncrop__nested0\.2__lpft10__mod-WLE$",
     "wle_model": r"__lesioncrop__nested0\.2__mod-WLE$",
     "eus_model": r"__lesioncrop__nested0\.2__mod-EUS$",
 }
+OFFLINE_CONDITIONS = []
+for factor in (3, 4):
+    suffix = rf"__nested0\.2__offlineaug1-{factor}x-i224-[0-9a-f]{{16}}__keep1$"
+    crop, full = f"offline_{factor}x", f"offline_{factor}x_full"
+    CONDITIONS[crop] = r"^freeze-\w+__fusion-gated__.*__lesioncrop" + suffix
+    CONDITIONS[full] = r"^freeze-\w+__fusion-gated__(?!.*__lesioncrop).*" + suffix
+    geometry = f"{full}_wle_geometry"
+    CONDITIONS[geometry] = (
+        rf"^freeze-\w+__fusion-gated__(?!.*__lesioncrop).*__nested0\.2"
+        rf"__offlineaug2-{factor}x-i224-[0-9a-f]{{16}}__keep1$")
+    OFFLINE_CONDITIONS.extend((crop, full, geometry))
 EXTERNAL = {"C2-6": "Centres 2-6", "C3": "Center-3"}
 for tag in EXTERNAL:
     CONDITIONS[f"ext_{tag}"] = rf"__lesioncrop__nested0\.2__ext-{tag}__keep1$"
     CONDITIONS[f"ext_{tag}_wle_model"] = rf"__lesioncrop__nested0\.2__ext-{tag}__mod-WLE$"
     CONDITIONS[f"ext_{tag}_eus_model"] = rf"__lesioncrop__nested0\.2__ext-{tag}__mod-EUS$"
+    # mixed GutCore/DINOv3 WLE + USFM EUS two-tower, warm-started from the same-centre ext runs
+    CONDITIONS[f"ext_{tag}_mixed_usfm_vitb16"] = (
+        rf"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__ext-{tag}__eus-usfm_vitb16__warmstart__keep1$")
 # mixed towers: DINOv3/EfficientNet WLE tower + an ultrasound-pretrained EUS tower, warm-started
 for _bb in ("usfmae_vitb16", "usfm_vitb16", "tinyusfm"):
-    CONDITIONS[f"mixed_{_bb}"] = rf"__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
+    # fusion-gated only: other fusions with the same tags get their own conditions below
+    CONDITIONS[f"mixed_{_bb}"] = rf"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
     CONDITIONS[f"mixed_{_bb}_frozen"] = rf"__lesioncrop__nested0\.2__eus-{_bb}__warmstart__frozentowers__keep1$"
     CONDITIONS[f"mixed_{_bb}_align"] = rf"__lesioncrop__nested0\.2__eus-{_bb}__warmstart__align[\d.]+__keep1$"
     CONDITIONS[f"mixed_{_bb}_frozen_align"] = (
@@ -99,14 +119,20 @@ for _bb in ("usfmae_vitb16", "usfm_vitb16", "tinyusfm"):
         rf"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__film__keep1$")
     CONDITIONS[f"mixed_{_bb}_frozen_film"] = (
         rf"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__frozentowers__film__keep1$")
+    # balanced softmax (34 --loss balanced_softmax), warm-started from the weighted-CE single models
+    CONDITIONS[f"mixed_{_bb}_bsm"] = rf"__loss-balanced_softmax__.*__lesioncrop__nested0\.2__bsm__eus-{_bb}__warmstart__keep1$"
+CONDITIONS["wle_model_bsm"] = r"__loss-balanced_softmax__.*__lesioncrop__nested0\.2__bsm__mod-WLE$"
+# frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
+for _bb in ("usfm_vitb16",):
+    CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
 COMPARED = ("ablation", "full_frame", "bg_patch", "boxmap", "symmetric", "aux", "ogm0.1", "ogm0.8",
-            "warm_start", "paired_only", "late_models")
+            "warm_start", "paired_only", "late_models", *OFFLINE_CONDITIONS)
 
 
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
-def load_conditions(backbones: tuple = BACKBONES) -> dict:
+def load_conditions(backbones: tuple = BACKBONES, only_conditions: tuple | None = None) -> dict:
     """(condition, backbone, task) -> {seed: run}, rows sorted by patient."""
     out = defaultdict(dict)
     for path in sorted((exp42.OOF_DIR).glob("*.npz")):
@@ -114,7 +140,7 @@ def load_conditions(backbones: tuple = BACKBONES) -> dict:
         if m is None or m["backbone"] not in backbones:
             continue
         cond = next((c for c, rx in CONDITIONS.items() if re.search(rx, m["config"])), None)
-        if cond is None:
+        if cond is None or (only_conditions is not None and cond not in only_conditions):
             continue
         d = np.load(path)
         order = np.argsort(d["patient_key"])
@@ -517,6 +543,7 @@ def main() -> None:
     meta = exp49.load_metadata()
     centres = dict(np.loadtxt(CENTRES, delimiter=",", skiprows=1, dtype=str))
     groups = load_conditions()
+    groups.update(load_conditions(("gutcore_vitl14",), ("gutcore_wle_lora",)))
     found = defaultdict(list)
     for (cond, backbone, task), runs in sorted(groups.items()):
         found[cond].append(f"{backbone}/{task}:{len(runs)}")

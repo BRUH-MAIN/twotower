@@ -412,11 +412,21 @@ class FusionHead(nn.Module):
             self.fuse = GatedFusion(hidden)
         elif fusion == "symmetric":
             self.fuse = SymmetricCrossAttentionFusion(hidden)
+        elif fusion == "xattn":
+            # frame-level cross-attention (fusion_ops.FrameCrossAttention), its own
+            # pooling over the attended tokens, then the gated fusion
+            self.fuse = GatedFusion(hidden)
         elif fusion in fusion_ops.FUSIONS:
             self.fuse = fusion_ops.make_fusion(fusion, hidden)
         else:
-            raise ValueError(f"unknown fusion type {fusion!r}; expected 'gated', 'symmetric' "
+            raise ValueError(f"unknown fusion type {fusion!r}; expected 'gated', 'symmetric', 'xattn' "
                              f"or one of {fusion_ops.FUSIONS}")
+        self.xattn = None
+        if fusion == "xattn" and self.fuse is not None:
+            if film or aux_heads or align_dim:
+                raise ValueError("fusion 'xattn' takes no FiLM, auxiliary heads or alignment")
+            self.xattn = fusion_ops.FrameCrossAttention(dims, hidden, self.modalities)
+            self.xpools = nn.ModuleDict({m: AttentionPool(hidden) for m in self.modalities})
         if film and self.fuse is None:
             raise ValueError("FiLM conditioning needs two modalities")
         # frame-level cross-modal conditioning before pooling (cadsel.fusion_ops.BiFiLM)
@@ -460,7 +470,13 @@ class FusionHead(nn.Module):
         if self.training and self.modality_dropout > 0:
             avail = self._drop_streams(avail)
         full = {}
-        for modality in self.modalities:
+        if self.xattn is not None:
+            masks = {m: batch[f"{m}_mask"] for m in self.modalities}
+            tokens = self.xattn({m: batch[m] for m in self.modalities}, masks, avail)
+            for modality in self.modalities:
+                pooled[modality] = self.xpools[modality](tokens[modality], masks[modality]) * \
+                    avail[modality].unsqueeze(1)
+        for modality in ([] if self.xattn is not None else self.modalities):
             present = avail[modality]
             # pooled over the stream's own frames; a dropped stream is zeroed after,
             # so the fused input is as before and the alignment sees the undropped stream

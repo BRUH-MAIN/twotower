@@ -20,6 +20,7 @@ released checkpoints, which must be downloaded into ``CADSEL_US_WEIGHTS``.
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -54,7 +55,10 @@ TOWERS = {
     "usfmae_vitb16": (768, "imagenet"),
     "usfm_vitb16": (768, "imagenet"),
     "tinyusfm": (192, "imagenet"),
+    # GI-endoscopy-pretrained (see _build_gutcore_tower), its own channel stats
+    "gutcore_vitl14": (1024, "gutcore"),
 }
+GUTCORE_STATS = ((0.570873, 0.328645, 0.251895), (0.273905, 0.198141, 0.171382))
 HF_MODEL_NAMES = {
     "mobilevit_s": "apple/mobilevit-small",
     "deit_s": "facebook/deit-small-patch16-224",
@@ -209,6 +213,56 @@ def _build_us_tower(backbone: str, unfreeze_last_n: int) -> tuple[nn.Module, lis
     return model, [*model.blocks[-unfreeze_last_n:], model.fc_norm]
 
 
+def _build_gutcore_tower(unfreeze_last_n: int) -> tuple[nn.Module, list[nn.Module]]:
+    """GutCore ViT-L/14 (Kim et al., medRxiv 2026, doi:10.64898/2026.07.01.26356993;
+    PolyForm Noncommercial 1.0.0): a DINOv3-style ViT pretrained on 5.6M GI
+    endoscopy images; returns the CLS token after the final norm. Built with
+    the authors' code, not vendored here: ``CADSEL_GUTCORE_SRC`` is the ``src``
+    folder of a github.com/SMC-GutX/GutCore clone, ``CADSEL_GUTCORE_WEIGHTS``
+    is ``GutCore-ViT-L.pth`` (Hugging Face SMC-GutX/GutCore, revision v0.1.0;
+    SHA-256 checked, strict load). Pretrained at 336 px; its RoPE takes 34's
+    224 px as is (experiment 59: frozen features at 224 match 336). Stochastic
+    depth off, like the other towers."""
+    import dataclasses
+    import sys
+
+    src, weights = os.environ.get("CADSEL_GUTCORE_SRC"), os.environ.get("CADSEL_GUTCORE_WEIGHTS")
+    if not src or not weights:
+        raise SystemExit("gutcore_vitl14 needs CADSEL_GUTCORE_SRC (GutCore clone's src/) and "
+                         "CADSEL_GUTCORE_WEIGHTS (GutCore-ViT-L.pth)")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from gutcore.config import ENCODER_CONFIG, ENCODER_FILENAME
+    from gutcore.encoder import build_encoder
+    from gutcore.weights import load_model_state_dict, verify_model_file
+
+    assert (ENCODER_CONFIG.mean, ENCODER_CONFIG.std) == GUTCORE_STATS
+    model = build_encoder(dataclasses.replace(ENCODER_CONFIG, drop_path_rate=0.0))
+    path = verify_model_file(Path(weights), ENCODER_FILENAME)
+    model.load_state_dict(load_model_state_dict(path, model.state_dict().keys()), strict=True)
+    return model, [*model.blocks[-unfreeze_last_n:], model.norm]
+
+
+class _LoRAProjection(nn.Module):
+    def __init__(self, base: nn.Linear, rank: int = 8, alpha: int = 16) -> None:
+        super().__init__()
+        self.base = base
+        self.in_features = base.in_features  # GutCore's attention also reads this.
+        self.scale = alpha / rank
+        self.down = nn.Linear(base.in_features, rank, bias=False)
+        self.up = nn.Linear(rank, base.out_features, bias=False)
+        nn.init.kaiming_uniform_(self.down.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.up.weight)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        # Call the base projection so GutCore's masked key bias stays in effect.
+        return self.base(inputs) + self.scale * self.up(self.down(inputs))
+
+
+# rank-8 LoRA on every block's qkv and output projection (34 --freeze lora)
+LORA_TOWERS = ("gutcore_vitl14", "usfm_vitb16")
+
+
 def build_tower(backbone: str = "efficientnet_b0", freeze: str = "partial",
                 unfreeze_last_n: int = 4) -> nn.Module:
     """One modality's tower. ``'partial'`` leaves only the last stage (CNNs)
@@ -216,10 +270,14 @@ def build_tower(backbone: str = "efficientnet_b0", freeze: str = "partial",
     trainable."""
     if backbone not in TOWERS:
         raise ValueError(f"unknown tower backbone {backbone!r}; expected one of {sorted(TOWERS)}")
+    if freeze == "lora" and backbone not in LORA_TOWERS:
+        raise ValueError(f"LoRA is defined only for {', '.join(LORA_TOWERS)}")
     if backbone in HF_MODEL_NAMES:
         model, partial = _build_hf_tower(backbone, unfreeze_last_n)
     elif backbone in US_TOWERS:
         model, partial = _build_us_tower(backbone, unfreeze_last_n)
+    elif backbone == "gutcore_vitl14":
+        model, partial = _build_gutcore_tower(unfreeze_last_n)
     else:
         model, partial = _build_cnn_tower(backbone)
 
@@ -227,8 +285,18 @@ def build_tower(backbone: str = "efficientnet_b0", freeze: str = "partial",
         pass
     elif freeze == "partial":
         _freeze_all_but(model, partial)
+    elif freeze == "lora":
+        model.requires_grad_(False)
+        for block in model.blocks:
+            if getattr(block.attn, "q_bias", None) is not None:
+                # timm's BEiT attention (USFM) otherwise calls F.linear on qkv.weight with its
+                # separate q/v bias, bypassing the module and so the adapter; the separate-bias
+                # path calls qkv(x) and then adds the same bias (Claude, 2026-11-29)
+                block.attn.qkv_bias_separate = True
+            block.attn.qkv = _LoRAProjection(block.attn.qkv)
+            block.attn.proj = _LoRAProjection(block.attn.proj)
     else:
-        raise ValueError(f"unknown freeze mode {freeze!r} (joint towers support 'none'/'partial')")
+        raise ValueError(f"unknown freeze mode {freeze!r}")
     return model
 
 
@@ -244,14 +312,18 @@ def tower_normalizers(backbone: str = "efficientnet_b0", modalities=None, modali
         return {m: make_classification_normalizer(*table[m]) for m in modalities}
     if norm == "imagenet":
         stats = (IMAGENET_MEAN, IMAGENET_STD)
+    elif norm == "gutcore":
+        stats = GUTCORE_STATS
     else:
         stats = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
     return {m: make_classification_normalizer(*stats) for m in modalities}
 
 
-def model_normalizers(tower_backbones: dict, modality_stats=None) -> dict:
+def model_normalizers(tower_backbones: dict, modality_stats=None, *, imagenet_for_modality=False) -> dict:
     """``tower_normalizers`` per modality when the towers differ:
     ``tower_backbones`` maps each modality to its tower backbone."""
+    if imagenet_for_modality:
+        modality_stats = {m: (IMAGENET_MEAN, IMAGENET_STD) for m in tower_backbones}
     return {m: tower_normalizers(b, [m], modality_stats)[m] for m, b in tower_backbones.items()}
 
 
@@ -272,6 +344,7 @@ class JointTwoTowerModel(nn.Module):
                  film: bool = False) -> None:
         super().__init__()
         self.backbone_name = backbone
+        self.freeze = freeze
         # one tower per modality; a single modality gives the single-backbone model
         self.modalities = list(MODALITY_NAMES if modalities is None else modalities)
         unknown = set(tower_backbones or {}) - set(self.modalities)
@@ -288,6 +361,23 @@ class JointTwoTowerModel(nn.Module):
             modalities=self.modalities, aux_heads=aux_heads, aux_detach=aux_detach, align_dim=align_dim,
             film=film,
         )
+
+    def checkpoint_state(self) -> dict:
+        if self.freeze == "lora":
+            # The base comes from the same pretrained weight file (GutCore's is SHA-256-verified).
+            return {name: param.detach() for name, param in self.named_parameters()
+                    if param.requires_grad}
+        return self.state_dict()
+
+    def load_checkpoint_state(self, state: dict) -> None:
+        if self.freeze != "lora":
+            self.load_state_dict(state)
+            return
+        expected = {name for name, param in self.named_parameters() if param.requires_grad}
+        if state.keys() != expected:
+            missing, unexpected = sorted(expected - state.keys()), sorted(state.keys() - expected)
+            raise ValueError(f"Incomplete LoRA checkpoint: missing={missing}, unexpected={unexpected}")
+        self.load_state_dict(state, strict=False)
 
     def tower_parameters(self, modality: str):
         """Everything only ``modality`` passes through: backbone, attention pool, encoder."""

@@ -154,3 +154,49 @@ class BiFiLM(nn.Module):
             gamma = 1 + torch.tanh(scale) * on
             out[m] = (frames[m] * gamma.unsqueeze(1) + (shift * on).unsqueeze(1)) * masks[m].unsqueeze(-1)
         return out
+
+
+class FrameCrossAttention(nn.Module):
+    """Bidirectional cross-attention between the two streams' frames
+    (experiment 60's ``xattn``, the most consistent fusion of its frozen-feature
+    screen): each stream's frames, projected to ``hidden`` with a modality
+    embedding, query the OTHER stream's frames plus a learned null key, then
+    pass a feed-forward block; both with residuals and pre-norm. The null key
+    is what a query attends to when the other stream is absent or dropped,
+    so no stream leaks in through attention. Returns per-frame tokens
+    (B, T, hidden) for ``FusionHead`` to pool and fuse. Runs in fp32 with
+    autocast off (attention softmax under fp16, see
+    ``SymmetricCrossAttentionFusion``)."""
+
+    def __init__(self, frame_dims: Mapping[str, int], hidden: int, modalities: Sequence[str],
+                 n_heads: int = 4) -> None:
+        super().__init__()
+        if len(modalities) != 2:
+            raise ValueError("cross-attention needs two modalities")
+        self.modalities = list(modalities)
+        self.proj = nn.ModuleDict({m: nn.Sequential(nn.Linear(frame_dims[m], hidden), nn.LayerNorm(hidden))
+                                   for m in self.modalities})
+        self.mod_emb = nn.Parameter(torch.randn(2, hidden) * 0.02)
+        self.null = nn.Parameter(torch.randn(1, 1, hidden) * 0.02)
+        self.qnorm = nn.ModuleDict({m: nn.LayerNorm(hidden) for m in self.modalities})
+        self.cross = nn.ModuleDict({m: nn.MultiheadAttention(hidden, n_heads, dropout=0.1, batch_first=True)
+                                    for m in self.modalities})
+        self.ff = nn.ModuleDict({m: nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, 2 * hidden), nn.GELU(),
+                                                  nn.Dropout(0.1), nn.Linear(2 * hidden, hidden))
+                                 for m in self.modalities})
+
+    def forward(self, frames: dict, masks: dict, avail: dict) -> dict:
+        a, b = self.modalities
+        with torch.autocast(device_type=frames[a].device.type, enabled=False):
+            tok = {m: self.proj[m](frames[m].float()) + self.mod_emb[i] for i, m in enumerate(self.modalities)}
+            B = tok[a].shape[0]
+            no = torch.zeros(B, 1, dtype=torch.bool, device=tok[a].device)
+            out = {}
+            for m, o in ((a, b), (b, a)):
+                keys = torch.cat([self.null.expand(B, -1, -1), tok[o]], 1)
+                hidden_o = (masks[o] * avail[o].unsqueeze(1)) < 0.5       # absent / dropped frames
+                att, _ = self.cross[m](self.qnorm[m](tok[m]), keys, keys, need_weights=False,
+                                       key_padding_mask=torch.cat([no, hidden_o], 1))
+                x = tok[m] + att
+                out[m] = x + self.ff[m](x)
+        return out
