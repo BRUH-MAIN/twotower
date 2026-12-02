@@ -1,0 +1,131 @@
+====================================================================================================
+1. saliency location vs correctness (AUROC of score for ranking correct above wrong; 0.5 = no relation)
+
+--- binary
+backbone              mod    n_ok n_wrong  lift ok lift wrong AUROC lift          95% CI AUROC peak
+efficientnet_b0       WLE     498     143   +0.115     +0.048      0.644     [0.60,0.69]      0.575
+efficientnet_b0       EUS     326      89   +0.004     -0.036      0.578     [0.52,0.64]      0.582
+resnet50              WLE     474     167   +0.151     +0.134      0.568     [0.52,0.62]      0.543
+resnet50              EUS     314     100   +0.074     +0.031      0.577     [0.51,0.65]      0.557
+convnext_tiny         WLE     512     129   +0.082     +0.036      0.588     [0.53,0.64]      0.591
+convnext_tiny         EUS     348      73   -0.013     -0.065      0.648     [0.58,0.71]      0.591
+mobilenet_v3_large    WLE     520     121   +0.132     +0.073      0.635     [0.58,0.69]      0.611
+mobilenet_v3_large    EUS     339      74   +0.165     +0.066      0.712     [0.64,0.77]      0.639
+mobilevit_s           WLE     511     130   +0.001     +0.004      0.502     [0.44,0.56]      0.513
+mobilevit_s           EUS     345      75   -0.001     -0.082      0.668     [0.59,0.74]      0.668
+deit_s                WLE     511     130   +0.045     +0.014      0.614     [0.55,0.67]      0.564
+deit_s                EUS     342      79   -0.042     -0.014      0.412     [0.34,0.49]      0.460
+dinov3_vits16         WLE     512     129   +0.032     +0.006      0.578     [0.52,0.63]      0.528
+dinov3_vits16         EUS     332      89   -0.002     +0.003      0.473     [0.40,0.55]      0.524
+  >> binary WLE: mean AUROC(lift) 0.590 (range 0.502-0.644); runs whose 95% CI excludes 0.5: 6/7; mean AUROC(peak) 0.561
+  >> binary EUS: mean AUROC(lift) 0.581 (range 0.412-0.712); runs whose 95% CI excludes 0.5: 6/7; mean AUROC(peak) 0.574
+
+--- subtype
+backbone              mod    n_ok n_wrong  lift ok lift wrong AUROC lift          95% CI AUROC peak
+efficientnet_b0       WLE     299     341   +0.176     +0.129      0.588     [0.54,0.63]      0.541
+efficientnet_b0       EUS     208     208   +0.027     -0.022      0.610     [0.56,0.66]      0.545
+resnet50              WLE     327     314   +0.122     +0.142      0.448     [0.41,0.49]      0.444
+resnet50              EUS     224     197   +0.106     +0.056      0.597     [0.54,0.65]      0.583
+convnext_tiny         WLE     323     318   +0.009     +0.003      0.518     [0.48,0.56]      0.541
+convnext_tiny         EUS     233     188   -0.027     -0.063      0.583     [0.52,0.63]      0.598
+mobilenet_v3_large    WLE     313     328   +0.159     +0.168      0.491     [0.45,0.54]      0.495
+mobilenet_v3_large    EUS     221     200   +0.106     +0.051      0.603     [0.55,0.65]      0.559
+mobilevit_s           WLE     303     338   +0.036     +0.029      0.520     [0.47,0.56]      0.530
+mobilevit_s           EUS     203     215   +0.012     -0.019      0.535     [0.48,0.59]      0.494
+deit_s                WLE     331     310   +0.021     +0.010      0.531     [0.49,0.58]      0.551
+deit_s                EUS     236     185   -0.029     -0.012      0.450     [0.39,0.50]      0.452
+dinov3_vits16         WLE     387     254   +0.021     +0.046      0.448     [0.40,0.49]      0.458
+dinov3_vits16         EUS     264     157   +0.034     +0.015      0.548     [0.49,0.61]      0.505
+  >> subtype WLE: mean AUROC(lift) 0.506 (range 0.448-0.588); runs whose 95% CI excludes 0.5: 3/7; mean AUROC(peak) 0.508
+  >> subtype EUS: mean AUROC(lift) 0.561 (range 0.450-0.610); runs whose 95% CI excludes 0.5: 4/7; mean AUROC(peak) 0.534
+
+====================================================================================================
+2. error consistency across towers (patient-level; independence expectation uses the mean error rate)
+
+--- binary: N=641, per-tower error rate mean 0.211 (range 0.189-0.261)
+  towers wrong:      0     1     2     3     4     5     6     7
+  observed n:      291   130    71    46    35    26    25    17
+  indep. expect: 121.5 228.1 183.5  82.0  22.0   3.5   0.3   0.0
+  wrong in all 7: 17; wrong in >=6: 42; right in all 7: 291
+
+--- subtype: N=641, per-tower error rate mean 0.491 (range 0.396-0.534)
+  towers wrong:      0     1     2     3     4     5     6     7
+  observed n:       73    85    74    89   103    74    79    64
+  indep. expect:   5.7  38.2 110.7 178.2 172.0  99.6  32.1   4.4
+  wrong in all 7: 64; wrong in >=6: 143; right in all 7: 73
+
+====================================================================================================
+3. predicted class among wrong predictions (share of errors), per tower
+
+--- binary   (errors -> predicted class)
+backbone                       NET     non-NET   n_err
+efficientnet_b0               0.43        0.57     143
+resnet50                      0.34        0.66     167
+convnext_tiny                 0.60        0.40     129
+mobilenet_v3_large            0.50        0.50     121
+mobilevit_s                   0.50        0.50     130
+deit_s                        0.47        0.53     130
+dinov3_vits16                 0.41        0.59     129
+  true class counts (n=641): NET=455, non-NET=186
+
+--- subtype   (errors -> predicted class)
+backbone                    NET_G1      NET_G2   Leiomyoma      Lipoma NonNeoplasm   n_err
+efficientnet_b0               0.15        0.27        0.20        0.17        0.21     342
+resnet50                      0.18        0.22        0.20        0.15        0.25     314
+convnext_tiny                 0.19        0.23        0.13        0.20        0.24     318
+mobilenet_v3_large            0.20        0.29        0.12        0.12        0.26     328
+mobilevit_s                   0.14        0.30        0.08        0.24        0.23     338
+deit_s                        0.22        0.24        0.08        0.23        0.24     310
+dinov3_vits16                 0.33        0.22        0.10        0.12        0.23     254
+  true class counts (n=641): NET_G1=411, NET_G2=44, Leiomyoma=24, Lipoma=96, NonNeoplasm=66
+
+====================================================================================================
+4. patients all 7 towers get wrong / right
+
+=== binary
+  wrong in all 7: n=17
+    class : NET=3/455 (1%), non-NET=14/186 (8%)
+    centre: Center-1=15/537, Center-2=0/25, Center-3=2/68, Center-4=0/4, Center-5=0/4, Center-6=0/3
+    has EUS: 10/17 (cohort 421/641)
+  right in all 7: n=291
+    class : NET=224/455 (49%), non-NET=67/186 (36%)
+    centre: Center-1=255/537, Center-2=13/25, Center-3=20/68, Center-4=3/4, Center-5=0/4, Center-6=0/3
+    has EUS: 193/291 (cohort 421/641)
+  all-7-wrong binary patients: Lipoma/Lipoma-11, Lipoma/Lipoma-28, Lipoma/Lipoma-54, Lipoma/Lipoma-64, NET_G1/NET_G1-301, NET_G1/NET_G1-329, NET_G1/NET_G1-403, NonNeoplasm/NonNeoplasm-11, NonNeoplasm/NonNeoplasm-12, NonNeoplasm/NonNeoplasm-13, NonNeoplasm/NonNeoplasm-27, NonNeoplasm/NonNeoplasm-3, NonNeoplasm/NonNeoplasm-30, NonNeoplasm/NonNeoplasm-58, NonNeoplasm/NonNeoplasm-60, NonNeoplasm/NonNeoplasm-62, NonNeoplasm/NonNeoplasm-8
+
+=== subtype
+  wrong in all 7: n=64
+    class : NET_G1=11/411 (3%), NET_G2=19/44 (43%), Leiomyoma=5/24 (21%), Lipoma=10/96 (10%), NonNeoplasm=19/66 (29%)
+    centre: Center-1=55/537, Center-2=1/25, Center-3=7/68, Center-4=0/4, Center-5=0/4, Center-6=1/3
+    has EUS: 39/64 (cohort 421/641)
+  right in all 7: n=73
+    class : NET_G1=25/411 (6%), NET_G2=0/44 (0%), Leiomyoma=0/24 (0%), Lipoma=46/96 (48%), NonNeoplasm=2/66 (3%)
+    centre: Center-1=63/537, Center-2=3/25, Center-3=6/68, Center-4=1/4, Center-5=0/4, Center-6=0/3
+    has EUS: 49/73 (cohort 421/641)
+
+====================================================================================================
+5. what adding EUS does on paired patients (n=421): mean change in P(true class) and prediction flips
+
+--- binary
+backbone                      NET    non-NET  flips  w->r  r->w  net
+efficientnet_b0            -0.004     +0.052     34    19    15   +4
+resnet50                   +0.026     -0.018     32    28     4  +24
+convnext_tiny              +0.070     -0.066     37    28     9  +19
+mobilenet_v3_large         +0.049     +0.002     35    25    10  +15
+mobilevit_s                +0.059     +0.063     53    38    15  +23
+deit_s                     +0.125     -0.101     60    42    18  +24
+dinov3_vits16              +0.060     -0.054     35    22    13   +9
+  (counts per class on paired patients: NET=325, non-NET=96)
+  net flips (wrong->right minus right->wrong) by TRUE class, summed over the 7 towers: NET=+135, non-NET=-17
+
+--- subtype
+backbone                   NET_G1     NET_G2  Leiomyoma     Lipoma NonNeoplas  flips  w->r  r->w  net
+efficientnet_b0            +0.053     -0.048     -0.058     +0.145     -0.035     85    49    18  +31
+resnet50                   +0.082     -0.018     -0.014     +0.115     -0.047     72    51    11  +40
+convnext_tiny              +0.076     -0.009     -0.015     +0.051     -0.050    118    86    13  +73
+mobilenet_v3_large         +0.137     +0.000     -0.002     +0.033     -0.099    121    76    10  +66
+mobilevit_s                +0.106     -0.015     -0.139     +0.126     -0.054    130    80    19  +61
+deit_s                     +0.077     +0.040     -0.021     +0.096     -0.079    146    91    19  +72
+dinov3_vits16              +0.133     -0.046     -0.027     +0.068     -0.157     96    58    18  +40
+  (counts per class on paired patients: NET_G1=299, NET_G2=26, Leiomyoma=14, Lipoma=49, NonNeoplasm=33)
+  net flips (wrong->right minus right->wrong) by TRUE class, summed over the 7 towers: NET_G1=+412, NET_G2=-10, Leiomyoma=-10, Lipoma=+34, NonNeoplasm=-43
