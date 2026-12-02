@@ -3,6 +3,9 @@
 # ---------------------------------------------------------------------------
 .venv/
 .venv-linux/
+.venv-*/
+# external colonoscopy datasets (cadsel.external_datasets); never publish them
+external_data/
 venv/
 __pycache__/
 *.py[cod]
@@ -11,7 +14,7 @@ __pycache__/
 .idea/
 .claude/settings.local.json
 .DS_Store
-
+.venv-cadsel
 # ---------------------------------------------------------------------------
 # Secrets (HF_TOKEN lives in .env)
 # ---------------------------------------------------------------------------
@@ -89,3 +92,8 @@ main (5).pdf
 First_Review_Sample_Presentation.pptx
 # third-party article (Scientific Data, in press)
 CAD-SEL_Dataset.pdf
+
+# Session handoff: internal paths and session names (see CLAUDE.md)
+HANDOFF.md
+# repo-root symlink to the results volume (git sees a symlink, not a directory)
+external_data

@@ -36,13 +36,14 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import fusion_ops
 from .config import MODALITY_NAMES, TASK_CLASSES
 from .data import Sample, make_normalizer
 from .models import set_active_modality
@@ -360,60 +361,147 @@ class SymmetricCrossAttentionFusion(nn.Module):
 class FusionHead(nn.Module):
     """Two-stream patient-level classifier.
 
-    ``modality_dropout`` randomly zeroes a stream during training. WLE is never
-    dropped when EUS is already absent, so a patient always keeps at least one
-    stream and the loss stays defined.
+    ``modality_dropout`` randomly zeroes a stream during training. Availability
+    is decided for both streams together, so a patient always keeps at least
+    one stream: a patient with one modality keeps it, and when both draws fire
+    for a paired patient one stream survives at random.
+
+    ``modalities`` names the streams, first = the one GatedFusion falls back
+    to. With a single modality there is nothing to fuse: the pooled, encoded
+    stream goes straight to the classifier (the single-backbone model, kept on
+    the same code path so its protocol matches the two-tower runs).
+
+    ``aux_heads`` adds one linear classifier per modality on that stream's
+    encoded descriptor (``forward(..., return_aux=True)`` returns their
+    logits). Trained with the main loss they are auxiliary unimodal losses;
+    with ``aux_detach`` they only read the stream, as the per-modality
+    confidence probes OGM-GE needs.
+
+    ``in_dim`` is one feature size for every stream, or ``{modality: size}``
+    when the towers differ (e.g. a DINOv3 WLE tower and a ViT-B EUS tower).
     """
 
     def __init__(
         self,
-        in_dim: int,
+        in_dim: int | Mapping[str, int],
         n_classes: int,
         hidden: int = 256,
         modality_dropout: float = 0.3,
         dropout: float = 0.3,
-        fusion: Literal["gated", "symmetric"] = "gated",
+        fusion: str = "gated",
+        modalities: Sequence[str] = tuple(MODALITY_NAMES),
+        aux_heads: bool = False,
+        aux_detach: bool = False,
+        align_dim: int = 0,
+        film: bool = False,
     ) -> None:
         super().__init__()
+        if len(modalities) not in (1, 2):
+            raise ValueError(f"FusionHead takes one or two modalities, got {list(modalities)}")
+        self.modalities = list(modalities)
         self.modality_dropout = modality_dropout
+        dims = {m: in_dim[m] if isinstance(in_dim, Mapping) else in_dim for m in self.modalities}
         self.encoders = nn.ModuleDict({
-            m: nn.Sequential(nn.Linear(in_dim, hidden), nn.ReLU(), nn.Dropout(dropout))
-            for m in MODALITY_NAMES
+            m: nn.Sequential(nn.Linear(dims[m], hidden), nn.ReLU(), nn.Dropout(dropout))
+            for m in self.modalities
         })
-        self.pools = nn.ModuleDict({m: AttentionPool(in_dim) for m in MODALITY_NAMES})
-        if fusion == "gated":
+        self.pools = nn.ModuleDict({m: AttentionPool(dims[m]) for m in self.modalities})
+        if len(self.modalities) == 1:
+            self.fuse = None
+        elif fusion == "gated":
             self.fuse = GatedFusion(hidden)
         elif fusion == "symmetric":
             self.fuse = SymmetricCrossAttentionFusion(hidden)
+        elif fusion == "xattn":
+            # frame-level cross-attention (fusion_ops.FrameCrossAttention), its own
+            # pooling over the attended tokens, then the gated fusion
+            self.fuse = GatedFusion(hidden)
+        elif fusion in fusion_ops.FUSIONS:
+            self.fuse = fusion_ops.make_fusion(fusion, hidden)
         else:
-            raise ValueError(f"unknown fusion type {fusion!r}; expected 'gated' or 'symmetric'")
+            raise ValueError(f"unknown fusion type {fusion!r}; expected 'gated', 'symmetric', 'xattn' "
+                             f"or one of {fusion_ops.FUSIONS}")
+        self.xattn = None
+        if fusion == "xattn" and self.fuse is not None:
+            if film or aux_heads or align_dim:
+                raise ValueError("fusion 'xattn' takes no FiLM, auxiliary heads or alignment")
+            self.xattn = fusion_ops.FrameCrossAttention(dims, hidden, self.modalities)
+            self.xpools = nn.ModuleDict({m: AttentionPool(hidden) for m in self.modalities})
+        if film and self.fuse is None:
+            raise ValueError("FiLM conditioning needs two modalities")
+        # frame-level cross-modal conditioning before pooling (cadsel.fusion_ops.BiFiLM)
+        self.film = fusion_ops.BiFiLM(dims, hidden, self.modalities) if film else None
         self.classifier = nn.Sequential(
             nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout),
             nn.Linear(hidden, n_classes),
         )
+        if aux_heads and self.fuse is None:
+            raise ValueError("auxiliary heads need two modalities")
+        self.aux_detach = aux_detach
+        self.aux = (nn.ModuleDict({m: nn.Linear(hidden, n_classes) for m in self.modalities})
+                    if aux_heads else None)
+        if align_dim and self.fuse is None:
+            raise ValueError("cross-modal alignment needs two modalities")
+        # projections for a cross-modal contrastive loss on each stream's descriptor
+        self.align = (nn.ModuleDict({m: nn.Linear(hidden, align_dim) for m in self.modalities})
+                      if align_dim else None)
 
-    def forward(self, batch: dict) -> torch.Tensor:
-        pooled, avail = {}, {}
-        for modality in MODALITY_NAMES:
-            frames, mask = batch[modality], batch[f"{modality}_mask"]
-            present = (mask.sum(dim=1) > 0.5).float()
+    def _drop_streams(self, present: dict) -> dict:
+        """Zero whole streams at random, leaving every patient at least one."""
+        a, b = self.modalities
+        paired = (present[a] * present[b]) > 0.5
+        drop_a = torch.rand_like(present[a]) < self.modality_dropout
+        drop_b = torch.rand_like(present[b]) < self.modality_dropout
+        both, keep_a = drop_a & drop_b, torch.rand_like(present[a]) < 0.5
+        drop_a, drop_b = drop_a & ~(both & keep_a), drop_b & ~(both & ~keep_a)
+        return {a: present[a] * (~(drop_a & paired)).float(),
+                b: present[b] * (~(drop_b & paired)).float()}
 
-            if self.training and self.modality_dropout > 0:
-                drop = torch.rand_like(present) < self.modality_dropout
-                # Never drop the last remaining stream.
-                other = MODALITY_NAMES[1] if modality == MODALITY_NAMES[0] else MODALITY_NAMES[0]
-                other_present = batch[f"{other}_mask"].sum(dim=1) > 0.5
-                drop = drop & other_present
-                present = present * (~drop).float()
-                mask = mask * present.unsqueeze(1)
+    def forward(self, batch: dict, return_aux: bool = False, return_embed: bool = False):
+        """``return_aux``: also the per-stream auxiliary logits and availability.
+        ``return_embed``: also each stream's L2-normalised alignment embedding,
+        computed before modality dropout, and which patients have both streams."""
+        pooled = {}
+        if self.fuse is None:
+            m = self.modalities[0]
+            return self.classifier(self.encoders[m](self.pools[m](batch[m], batch[f"{m}_mask"])))
+        avail = {m: (batch[f"{m}_mask"].sum(dim=1) > 0.5).float() for m in self.modalities}
+        has_both = (avail[self.modalities[0]] * avail[self.modalities[1]]) > 0.5
+        if self.training and self.modality_dropout > 0:
+            avail = self._drop_streams(avail)
+        full = {}
+        if self.xattn is not None:
+            masks = {m: batch[f"{m}_mask"] for m in self.modalities}
+            tokens = self.xattn({m: batch[m] for m in self.modalities}, masks, avail)
+            for modality in self.modalities:
+                pooled[modality] = self.xpools[modality](tokens[modality], masks[modality]) * \
+                    avail[modality].unsqueeze(1)
+        for modality in ([] if self.xattn is not None else self.modalities):
+            present = avail[modality]
+            # pooled over the stream's own frames; a dropped stream is zeroed after,
+            # so the fused input is as before and the alignment sees the undropped stream
+            full[modality] = self.encoders[modality](
+                self.pools[modality](batch[modality], batch[f"{modality}_mask"]))
+            pooled[modality] = full[modality] * present.unsqueeze(1)
+        if self.film is not None:
+            # each stream's frames conditioned on the other's unmodulated descriptor,
+            # then pooled and encoded again; alignment keeps the unmodulated ones
+            masks = {m: batch[f"{m}_mask"] for m in self.modalities}
+            frames = self.film({m: batch[m] for m in self.modalities}, masks, full, avail)
+            for modality in self.modalities:
+                pooled[modality] = self.encoders[modality](
+                    self.pools[modality](frames[modality], masks[modality])) * avail[modality].unsqueeze(1)
 
-            pooled[modality] = self.encoders[modality](self.pools[modality](frames, mask))
-            pooled[modality] = pooled[modality] * present.unsqueeze(1)
-            avail[modality] = present
-
-        a, b = (pooled[m] for m in MODALITY_NAMES)
-        flags = torch.stack([avail[m] for m in MODALITY_NAMES], dim=1)
-        return self.classifier(self.fuse(a, b, flags))
+        a, b = (pooled[m] for m in self.modalities)
+        flags = torch.stack([avail[m] for m in self.modalities], dim=1)
+        logits = self.classifier(self.fuse(a, b, flags))
+        if return_embed:
+            emb = {m: F.normalize(self.align[m](full[m]).float(), dim=1) for m in self.modalities}
+            return logits, emb, has_both
+        if not return_aux:
+            return logits
+        aux = {m: self.aux[m](pooled[m].detach() if self.aux_detach else pooled[m]) for m in self.modalities}
+        return logits, aux, avail
 
 
 # ---------------------------------------------------------------------------

@@ -15,12 +15,15 @@ that have EUS frames (the same denominators 34 reports).
 
     python -m experiments.src.41_two_tower_ablation_bargraphs            # score + plot
     python -m experiments.src.41_two_tower_ablation_bargraphs --plot-only
+    python -m experiments.src.41_two_tower_ablation_bargraphs --variants   # score follow-up runs only
+    python -m experiments.src.41_two_tower_ablation_bargraphs --score-only # predictions only, no tables
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import importlib
 import json
 import re
 import sys
@@ -36,9 +39,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cadsel.config import MODALITY_NAMES, PROJECT_ROOT
 from cadsel.data import build_joint_manifest, joint_strata_key, patient_level_folds
+from cadsel.external_datasets import get_spec, modality_views
 from cadsel.fusion import SUBTYPES, patient_classes, patient_label
 from cadsel.joint_fusion_data import JointPatientDataset, joint_collate
-from cadsel.joint_fusion_model import JointTwoTowerModel, tower_normalizers
+from cadsel.joint_fusion_model import JointTwoTowerModel, model_normalizers
+from cadsel.train_fusion import score as recorded_metrics
 
 RESULTS_DIR = PROJECT_ROOT / "experiments" / "results" / "joint_fusion_runs"
 OUT_DIR = PROJECT_ROOT / "experiments" / "results" / "41_two_tower_ablation"
@@ -67,6 +72,13 @@ BACKBONES = [
     ("deit_s", "DeiT-S", "DeiT-S", "#008300"),
     ("dinov3_vits16", "DINOv3 ViT-S/16", "DINOv3-S", "#4a3aa7"),
 ]
+# Colours reserved for the cluster follow-up's bigger DINOv3 towers (slot-8
+# red, then a lighter violet that reads as DINOv3's family); appended to
+# BACKBONES' slots once their runs exist.
+CLUSTER_BACKBONES = [
+    ("dinov3_vitb16", "DINOv3 ViT-B/16", "DINOv3-B", "#e34948"),
+    ("dinov3_vitl16", "DINOv3 ViT-L/16", "DINOv3-L", "#9085e9"),
+]
 METRICS = {
     "binary": [("auroc", "ROC AUC"), ("acc", "Accuracy"), ("bal", "Balanced accuracy"),
                ("precision", "Precision (NET)"), ("recall", "Recall / sensitivity (NET)"),
@@ -83,19 +95,39 @@ SURFACE, INK, INK2, MUTED, GRID, AXIS = "#fcfcfb", "#0b0b0b", "#52514e", "#89878
 # ---------------------------------------------------------------------------
 # Scoring
 # ---------------------------------------------------------------------------
-def load_runs() -> list[dict]:
+def is_ablation_config(run: dict) -> bool:
+    """The ablation's own configuration; the follow-up variants (full
+    frame, symmetric fusion, external-centre test, the runs retrained with
+    the modality-dropout fix) are compared elsewhere."""
+    return (bool(run.get("lesion_crop")) and run.get("fusion", "gated") == "gated"
+            and not run.get("external_test_centres") and not run.get("paired_only")
+            and not run.get("keep_one_stream")
+            and not run.get("offline_augmentation")
+            and run.get("dataset", "cadsel") == "cadsel"
+            and run.get("modalities", MODALITY_NAMES) == MODALITY_NAMES)
+
+
+def load_runs(ablation_only: bool = True) -> list[dict]:
     runs = []
     for path in sorted(RESULTS_DIR.glob("*__nested*.json")):
         run = json.loads(path.read_text())
         if run.get("inner_val_fraction", 0) <= 0 or run["folds_done"] != run["n_splits"]:
             continue
+        if ablation_only and not is_ablation_config(run):
+            continue
         runs.append(run)
     return runs
 
 
+def _run_spec(run: dict):
+    """(dataset spec, this run's modalities); runs from before the registry are CAD-SEL."""
+    spec = get_spec(run.get("dataset", "cadsel"))
+    return spec, list(run.get("modalities") or spec.modalities)
+
+
 def _normalize_frames(images: dict, normalizers: dict, device: torch.device) -> dict:
     out = {}
-    for m in MODALITY_NAMES:
+    for m in images:
         x = images[m].to(device, non_blocking=True)
         B, T, C, H, W = x.shape
         flat = normalizers[m](x.reshape(B * T, C, H, W).float())
@@ -107,19 +139,34 @@ def build_fold_inputs(run: dict, num_workers: int) -> list[dict]:
     """Each outer fold's test patients as pre-collated uint8 batches. The
     inputs depend only on the split / frame-selection settings, not on the
     backbone or task, so every run of one seed shares them."""
-    samples = build_joint_manifest()
+    spec, mods = _run_spec(run)
+    samples = spec.manifest()
     if run.get("paired_only"):
-        paired_keys = {s.patient_key for s in samples if s.modality == "EUS"}
-        samples = [s for s in samples if s.patient_key in paired_keys]
-    folds = patient_level_folds(samples, n_folds=run["n_splits"], seed=run["seed"],
-                                 strata_key=joint_strata_key)
+        have = {}
+        for s in samples:
+            have.setdefault(s.patient_key, set()).add(s.modality)
+        samples = [s for s in samples if have[s.patient_key] >= set(spec.modalities)]
+    if run.get("external_test_centres"):
+        exp34 = importlib.import_module("experiments.src.34_joint_fusion_train")
+        held_out = set(run["external_test_centres"].split(","))
+        centre = exp34.patient_centres(samples)
+        folds = [([s for s in samples if centre[s.patient_key] not in held_out],
+                  [s for s in samples if centre[s.patient_key] in held_out])]
+    else:
+        folds = patient_level_folds(samples, n_folds=run["n_splits"], seed=run["seed"],
+                                     strata_key=spec.strata_key)
     out = []
     for k, (_, test_samples) in enumerate(folds):
-        ds = JointPatientDataset(test_samples, "subtype", img_size=run["img_size"],
+        # folds are built on every modality, then reduced to the run's (as in 34)
+        test_samples = [s for s in test_samples if s.modality in mods]
+        ds = JointPatientDataset(test_samples, run["task"], img_size=run["img_size"],
                                   max_frames=run["max_frames"], train=False, seed=run["seed"],
                                   lesion_crop=run.get("lesion_crop", False),
-                                  bg_remove_prob=run.get("bg_remove_prob", 0.0))
-        loader = DataLoader(ds, batch_size=16, shuffle=False, collate_fn=joint_collate,
+                                  bg_remove_prob=run.get("bg_remove_prob", 0.0),
+                                  input_variant=run.get("input_variant"), modalities=mods,
+                                  classes=spec.classes(run["task"]), label_of=spec.label_of)
+        batch_size = run["batch_size"] if run.get("offline_augmentation") else 16
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=joint_collate,
                             num_workers=num_workers)
         batches = [(images, masks) for images, masks, _ in loader]
         out.append({"patient_keys": list(ds.patient_keys),
@@ -131,10 +178,15 @@ def build_fold_inputs(run: dict, num_workers: int) -> list[dict]:
 @torch.no_grad()
 def score_run(run: dict, fold_inputs: list[dict], device: torch.device) -> dict:
     task = run["task"]
-    classes = patient_classes(task)
-    normalizers = tower_normalizers(run.get("backbone", "efficientnet_b0"))
+    spec, mods = _run_spec(run)
+    classes = spec.classes(task)
+    views = modality_views(mods)
+    # runs from before mixed towers use one backbone for every modality
+    tower_backbones = run.get("tower_backbones") or {m: run.get("backbone", "efficientnet_b0") for m in mods}
+    normalizers = model_normalizers(tower_backbones, spec.modality_stats(),
+                                    imagenet_for_modality=bool(run.get("offline_augmentation")))
     keys, fold_of, y, paired = [], [], [], []
-    probs = {name: [] for name in ABLATION_MODALITIES}
+    probs = {name: [] for name in views}
     for f in sorted(run["folds"], key=lambda f: f["fold"]):
         k = f["fold"]
         ck = torch.load(RESULTS_DIR / run["run_name"] / f"fold{k}_best.pt", map_location="cpu",
@@ -142,20 +194,26 @@ def score_run(run: dict, fold_inputs: list[dict], device: torch.device) -> dict:
         model = JointTwoTowerModel(len(classes), backbone=ck.get("backbone", "efficientnet_b0"),
                                     freeze=ck["freeze"], fusion=ck["fusion"],
                                     modality_dropout=ck["modality_dropout"],
-                                    unfreeze_last_n=ck.get("unfreeze_last_n", 4)).to(device).eval()
-        model.load_state_dict(ck["model_state_dict"])
+                                    unfreeze_last_n=ck.get("unfreeze_last_n", 4),
+                                    modalities=ck.get("modalities", mods),
+                                    aux_heads=ck.get("aux_heads", False),
+                                    aux_detach=ck.get("aux_detach", False),
+                                    tower_backbones=ck.get("tower_backbones"),
+                                    align_dim=ck.get("align_dim", 0),
+                                    film=ck.get("film", False)).to(device).eval()
+        model.load_checkpoint_state(ck["model_state_dict"])
         inp = fold_inputs[k]
         for images, masks in inp["batches"]:
             images_norm = _normalize_frames(images, normalizers, device)
-            paired.append(((masks["WLE"].sum(dim=1) > 0.5) & (masks["EUS"].sum(dim=1) > 0.5)).numpy())
-            for name, use_modalities in ABLATION_MODALITIES.items():
+            paired.append(torch.stack([masks[m].sum(dim=1) > 0.5 for m in mods]).all(dim=0).numpy())
+            for name, use_modalities in views.items():
                 masks_dev = {m: (masks[m] if m in use_modalities else torch.zeros_like(masks[m])).to(device)
-                             for m in MODALITY_NAMES}
+                             for m in mods}
                 logits = model(images_norm, masks_dev)
                 probs[name].append(torch.softmax(logits.float(), dim=1).cpu().numpy())
         keys += inp["patient_keys"]
         fold_of += [k] * len(inp["patient_keys"])
-        y += [classes.index(patient_label(st, task)) for st in inp["subtypes"]]
+        y += [classes.index(spec.label_of(st, task)) for st in inp["subtypes"]]
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -202,7 +260,10 @@ def collect(runs: list[dict], device: torch.device, num_workers: int) -> None:
         if (OUT_DIR / "oof" / f"{run['run_name']}.npz").exists():
             continue
         key = (run["seed"], run["n_splits"], run.get("paired_only", False), run["img_size"],
-               run["max_frames"], run.get("lesion_crop", False), run.get("bg_remove_prob", 0.0))
+               run["max_frames"], run.get("lesion_crop", False), run.get("bg_remove_prob", 0.0),
+               run.get("external_test_centres"), run.get("dataset", "cadsel"),
+               tuple(run.get("modalities") or ()), run.get("input_variant"),
+               run["batch_size"] if run.get("offline_augmentation") else 16)
         groups[key].append(run)
     for key, group in groups.items():
         print(f"seed {key[0]}: loading test-fold inputs for {len(group)} run(s)", flush=True)
@@ -213,11 +274,14 @@ def collect(runs: list[dict], device: torch.device, num_workers: int) -> None:
             worst = 0.0
             for f in run["folds"]:
                 sel = pred["fold"] == f["fold"]
-                m = fold_metrics(pred["probs_fused"][sel], pred["y"][sel], run["task"])
+                probs = pred["probs_fused"][sel]
+                m = recorded_metrics(probs.argmax(1), pred["y"][sel], probs.shape[1])
                 worst = max(worst, abs(m["bal"] - f["ablations"]["fused"]["unpaired"]["bal"]))
             flag = "" if worst < 5e-4 else "   <-- differs from the recorded fold scores"
             print(f"  {run['backbone']:20s} {run['task']:8s} s{run['seed']:<4d} "
                   f"max |bal - recorded| over folds = {worst:.4f}{flag}", flush=True)
+            if run.get("offline_augmentation") and worst != 0.0:
+                raise RuntimeError(f"{run['run_name']}: offline augmentation rescoring differs from training")
             np.savez_compressed(OUT_DIR / "oof" / f"{run['run_name']}.npz", **pred)
         del fold_inputs
 
@@ -457,16 +521,30 @@ def main() -> None:
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--only", default=None, help="regex filter on run_name (smoke tests)")
+    p.add_argument("--variants", action="store_true",
+                   help="score the follow-up variant runs (full frame, symmetric fusion, external centres) "
+                        "into oof/ and stop; the tables and bar graphs stay ablation-only")
+    p.add_argument("--score-only", action="store_true",
+                   help="write the oof/*.npz predictions and stop, leaving the tables and plots alone "
+                        "(for a machine that holds only some of the runs, e.g. the cluster)")
     args = p.parse_args()
 
     import matplotlib
     matplotlib.use("Agg")
     matplotlib.rcParams["font.family"] = "sans-serif"
 
-    runs = load_runs()
+    runs = load_runs(ablation_only=not args.variants)
+    if args.variants:
+        runs = [r for r in runs if not is_ablation_config(r)]
     if args.only:
         runs = [r for r in runs if re.search(args.only, r["run_name"])]
     print(f"{len(runs)} completed nested run(s)")
+    if not runs:
+        # writing the tables now would overwrite them with headers only
+        raise SystemExit(f"no matching runs under {RESULTS_DIR} (is the results volume mounted?)")
+    if args.variants or args.score_only:
+        collect(runs, torch.device(args.device), args.num_workers)
+        return
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     PLOT_DIR.mkdir(parents=True, exist_ok=True)
     if not args.plot_only:

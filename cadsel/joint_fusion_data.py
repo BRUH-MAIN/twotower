@@ -26,16 +26,20 @@ modality (the 220 WLE-only patients' EUS side), not for ordinary frame
 scarcity, so EfficientNet-B0's BatchNorm layers see all-real, non-degenerate
 batches for every present-modality frame.
 
-Two optional, mutually-exclusive per-frame content transforms (applied
-before the standard augmentation pipeline): ``lesion_crop`` (always crop to
-the lesion box + context padding) and ``bg_remove_prob`` (stochastically,
-train-time only, erase everything outside the lesion box instead).
+Optional, mutually-exclusive per-frame content transforms (applied before
+the standard augmentation pipeline): ``lesion_crop`` (always crop to the lesion
+box + context padding), ``bg_remove_prob`` (stochastically, train-time only,
+erase everything outside the lesion box instead) and ``input_variant``
+(``bg_patch`` or ``boxmap``: train and test on lesion-free inputs, the
+retrained version of Experiment 3's shortcut test).
 """
 
 from __future__ import annotations
 
 import random
 from collections import defaultdict
+from io import BytesIO
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -139,12 +143,50 @@ def _bg_remove(im: "Image.Image", sample: Sample, pad_frac: float = 0.3) -> "Ima
     return Image.fromarray(out)
 
 
+def _largest_free_rect(boxes, W: int, H: int):
+    """Biggest strip above/below/left/right of the box union, at least 24 px
+    each way. Same logic as ``experiments/ablation_inputs.py::largest_free_rect``,
+    duplicated for the reason given in ``_boxes_for``."""
+    x1, x2 = min(b[0] for b in boxes), max(b[2] for b in boxes)
+    y1, y2 = min(b[1] for b in boxes), max(b[3] for b in boxes)
+    cands = [(0, 0, W, y1), (0, y2, W, H), (0, 0, x1, H), (x2, 0, W, H)]
+    cands = [c for c in cands if c[2] - c[0] >= 24 and c[3] - c[1] >= 24]
+    return max(cands, key=lambda c: (c[2] - c[0]) * (c[3] - c[1])) if cands else None
+
+
+def _bg_patch(im: "Image.Image", sample: Sample) -> "Image.Image":
+    """The largest strip no lesion box touches: no lesion, no box outline.
+    As ``build_five_variants``'s ``bg_patch``, except that a frame without a
+    box, or without a free strip, becomes black rather than the full frame,
+    so a model trained on this never sees a lesion."""
+    W, H = im.size
+    boxes = _boxes_for(sample, W, H)
+    free = _largest_free_rect(boxes, W, H) if boxes else None
+    return im.crop(free) if free is not None else Image.new("RGB", (W, H))
+
+
+def _boxmap(im: "Image.Image", sample: Sample) -> "Image.Image":
+    """Black canvas with the lesion boxes drawn white: box geometry only, as
+    ``build_five_variants``'s ``boxmap``."""
+    W, H = im.size
+    canvas = np.zeros((H, W, 3), dtype=np.uint8)
+    for (x1, y1, x2, y2) in _boxes_for(sample, W, H):
+        canvas[y1:y2, x1:x2] = 255
+    return Image.fromarray(canvas)
+
+
+INPUT_VARIANTS = {"bg_patch": _bg_patch, "boxmap": _boxmap}
+
+
 class JointPatientDataset(Dataset):
     """Returns ``(images, masks, label)`` for one patient.
 
     ``images``: ``{modality: (max_frames, C, H, W) uint8}``.
     ``masks``: ``{modality: (max_frames,) float32}``, 1.0 for a real frame.
     ``label``: ``int``, the patient-level class index for ``task``.
+
+    With an offline cache, each fit patient contributes one deterministically
+    resized original bag and one bag per cached version each epoch.
     """
 
     def __init__(
@@ -157,15 +199,33 @@ class JointPatientDataset(Dataset):
         seed: int = 0,
         lesion_crop: bool = False,
         bg_remove_prob: float = 0.0,
+        input_variant: str | None = None,
+        modalities: Sequence[str] | None = None,
+        classes: Sequence[str] | None = None,
+        label_of=None,
+        offline_variants: dict[str, tuple[Path | bytes, ...]] | None = None,
     ) -> None:
+        # modalities / classes / label_of default to CAD-SEL's; other datasets
+        # pass their DatasetSpec's (cadsel.external_datasets)
         self.task = task
-        self.classes = patient_classes(task)
+        self.modalities = list(MODALITY_NAMES if modalities is None else modalities)
+        self.classes = list(patient_classes(task) if classes is None else classes)
+        self.label_of = patient_label if label_of is None else label_of
         self.img_size = img_size
         self.max_frames = max_frames
         self.train = train
+        self.offline_variants = offline_variants
+        self.offline_factor = 1
         self.seed = seed
         self.lesion_crop = lesion_crop
         self.bg_remove_prob = bg_remove_prob
+        self.input_variant = input_variant
+        if input_variant is not None and (lesion_crop or bg_remove_prob > 0):
+            raise ValueError("input_variant replaces the frame; it excludes lesion_crop and bg_remove_prob")
+        if offline_variants is not None:
+            if not train or input_variant is not None or bg_remove_prob != 0:
+                raise ValueError("offline variants require training with original full frames or lesion crops")
+            self.offline_factor += len(next(iter(offline_variants.values()), ()))
 
         by_patient = _group_by_patient_modality(samples)
         self.patient_keys = sorted(by_patient)
@@ -173,7 +233,7 @@ class JointPatientDataset(Dataset):
         meta = {s.patient_key: s for s in samples}
         self.subtype = {k: meta[k].subtype for k in self.patient_keys}
 
-        if train:
+        if train and offline_variants is None:
             self.transform = T.Compose([
                 T.RandomResizedCrop(img_size, scale=(0.7, 1.0)),
                 T.RandomHorizontalFlip(),
@@ -184,9 +244,9 @@ class JointPatientDataset(Dataset):
             self.transform = T.Resize((img_size, img_size))
 
     def __len__(self) -> int:
-        return len(self.patient_keys)
+        return len(self.patient_keys) * self.offline_factor
 
-    def _sample_modality(self, patient_key: str, modality: str, rng: random.Random):
+    def _sample_modality(self, patient_key: str, modality: str, rng: random.Random, version: int):
         pool = self.frames[patient_key].get(modality, [])
         imgs = np.zeros((self.max_frames, self.img_size, self.img_size, 3), dtype=np.uint8)
         mask = np.zeros(self.max_frames, dtype=np.float32)
@@ -194,31 +254,40 @@ class JointPatientDataset(Dataset):
             return imgs, mask
         chosen = [pool[rng.randrange(len(pool))] for _ in range(self.max_frames)]
         for i, s in enumerate(chosen):
-            with Image.open(s.image) as im0:
-                im = im0.convert("RGB")
-            if self.lesion_crop:
-                im = _lesion_crop(im, s)
-            elif self.train and self.bg_remove_prob > 0 and rng.random() < self.bg_remove_prob:
-                im = _bg_remove(im, s)
-            im = self.transform(im)
-            imgs[i] = np.asarray(im, dtype=np.uint8)
+            if version:
+                source = self.offline_variants[s.image][version - 1]
+                with Image.open(BytesIO(source) if isinstance(source, bytes) else source) as variant:
+                    imgs[i] = np.asarray(variant.convert("RGB"), dtype=np.uint8)
+            else:
+                with Image.open(s.image) as im0:
+                    im = im0.convert("RGB")
+                if self.input_variant is not None:
+                    im = INPUT_VARIANTS[self.input_variant](im, s)
+                elif self.lesion_crop:
+                    im = _lesion_crop(im, s)
+                elif self.train and self.bg_remove_prob > 0 and rng.random() < self.bg_remove_prob:
+                    im = _bg_remove(im, s)
+                imgs[i] = np.asarray(self.transform(im), dtype=np.uint8)
             mask[i] = 1.0
         return imgs, mask
 
     def __getitem__(self, index: int):
-        patient_key = self.patient_keys[index]
+        version, patient_index = (divmod(index, len(self.patient_keys))
+                                  if self.offline_variants is not None else (0, index))
+        patient_key = self.patient_keys[patient_index]
         rng = random.Random((self.seed * 1_000_003) ^ index)
         images, masks = {}, {}
-        for modality in MODALITY_NAMES:
-            imgs, mask = self._sample_modality(patient_key, modality, rng)
+        for modality in self.modalities:
+            imgs, mask = self._sample_modality(patient_key, modality, rng, version)
             images[modality] = torch.from_numpy(np.ascontiguousarray(imgs.transpose(0, 3, 1, 2)))
             masks[modality] = torch.from_numpy(mask)
-        label = self.classes.index(patient_label(self.subtype[patient_key], self.task))
+        label = self.classes.index(self.label_of(self.subtype[patient_key], self.task))
         return images, masks, label
 
 
 def joint_collate(batch):
-    images = {m: torch.stack([b[0][m] for b in batch]) for m in MODALITY_NAMES}
-    masks = {m: torch.stack([b[1][m] for b in batch]) for m in MODALITY_NAMES}
+    modalities = list(batch[0][0])          # the dataset's modality order
+    images = {m: torch.stack([b[0][m] for b in batch]) for m in modalities}
+    masks = {m: torch.stack([b[1][m] for b in batch]) for m in modalities}
     labels = torch.tensor([b[2] for b in batch], dtype=torch.long)
     return images, masks, labels
