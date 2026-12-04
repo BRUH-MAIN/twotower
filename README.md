@@ -1,412 +1,234 @@
-# CAD-SEL — reproduction of the technical-validation baselines
+# CAD-SEL two-tower: the research record
 
-A PyTorch reimplementation of the baseline detection experiments in:
+Patient-level classification of colorectal subepithelial lesions on the public
+[CAD-SEL dataset](https://doi.org/10.1038/s41597-026-07331-y) (Xu et al., *Scientific Data* 2026).
+The dataset has 641 patients from six Chinese centres. All have white-light endoscopy (WLE) and 421
+also have endoscopic ultrasound (EUS). There are two tasks:
 
-> Xu, L., Chen, S., Li, C. *et al.* **CAD-SEL: A dual-modal colonoscopy dataset of
-> subepithelial lesion.** *Scientific Data* (2026).
-> <https://doi.org/10.1038/s41597-026-07331-y>
+- **binary:** neuroendocrine tumour (NET) vs non-NET;
+- **subtype:** five classes (NET G1, NET G2, leiomyoma, lipoma, non-neoplastic).
 
-It reproduces the dataset characterisation (Table 2, Fig 3) and the technical
-validation grid behind **Table 4** (multi-class detection) and **Table 5**
-(binary NET vs non-NET detection): four Faster R-CNN variants × two colonoscopy
-modalities × two labelling schemes = 16 training runs.
+This branch (`paper`) is the complete record: experiments 01–85, the negative results, the
+leakage audit, and the archived detector and classifier campaigns. The [`main`](../../tree/main)
+branch holds only the best models, the code to reproduce them, and the result charts.
 
-> **Start with [FINDINGS.md](FINDINGS.md)** — consolidated results, the
-> shortcut-learning audit, which mitigations work, and the Windows/PyTorch traps
-> worth knowing before running anything. [experiments/README.md](experiments/README.md)
-> has the audit in detail.
+| Start here | What it holds |
+|---|---|
+| [`paper/PAPER_PACK.md`](paper/PAPER_PACK.md) | Every paper-ready number with its source file: methods, results, limitations, the leakage audit (§7.1) |
+| [`FINDINGS.md`](FINDINGS.md) | The detection reproduction and the shortcut-learning campaign (experiments 01–33) |
+| [`SHORTCUT_LEARNING.md`](SHORTCUT_LEARNING.md), [`experiments/README.md`](experiments/README.md) | The shortcut audit in detail |
+| [`MODELS_TESTED.md`](MODELS_TESTED.md) | Every architecture tried |
+| [`docs/DETECTION_REPRODUCTION.md`](docs/DETECTION_REPRODUCTION.md) | How to rerun the dataset paper's detection baselines (its Tables 4 and 5) |
 
-## Setup
+## Architectures
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+The figures are drawn from the code by `experiments/src/85_architecture_diagrams.py`. Each PNG in
+`docs/figures/` has a vector PDF and SVG next to it, sized for a 190 mm journal page.
+
+### Two-tower model
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_two_tower_dark.png">
+  <img alt="Gated two-tower model: per-modality encoders, attention pooling, gated fusion; nested CV split and warm start" src="docs/figures/arch_two_tower.png">
+</picture>
+
+- **Towers.** Each modality has its own pretrained encoder. Only the last 4 blocks and the final
+  norm train; LoRA was tried and did not do better.
+- **Pooling and fusion.** Up to 4 lesion crops per modality pass through the tower. Attention
+  pooling weights them into one vector per modality, and a gate decides how much EUS to mix in.
+  With no EUS, the gate falls back to the WLE vector. Modality dropout (p 0.3) trains that case
+  on paired patients too.
+- **Warm start.** The two-tower model starts from the WLE-only and EUS-only models of the same
+  fold and seed.
+
+### Fusion operators tried
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_fusion_variants_dark.png">
+  <img alt="Fusion operators: concatenation, bilinear pooling, symmetric attention, frame cross-attention, bidirectional FiLM, late fusion with echo features" src="docs/figures/arch_fusion_variants.png">
+</picture>
+
+None of the learned operators (a–e, `cadsel/fusion.py` and `cadsel/fusion_ops.py`) beat the gated
+head (experiments 54 and 60). For subtype, the best model is late fusion (f): the average of
+separately fine-tuned models plus a small logistic model on EUS echogenicity features (74).
+
+### Detectors
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_detectors_dark.png">
+  <img alt="Faster R-CNN with FPN and the one-stage FCOS and YOLO11 detectors" src="docs/figures/arch_detectors.png">
+</picture>
+
+The project started by reproducing the dataset paper's four Faster R-CNN baselines (01–25). It then
+tried detector extensions: fitted anchors, repeat-factor sampling, multiscale training, EMA, FCOS,
+and EfficientNet-B0 and DINOv3 backbones. YOLO11 was tried in Track B (28–31).
+
+### Box-free inference
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_box_free_dark.png">
+  <img alt="Experiment 82: a lesion detector trained inside each outer fold replaces the annotated box at test time" src="docs/figures/arch_box_free.png">
+</picture>
+
+Every lesion-crop result crops at the annotators' boxes. Experiment 82 tests what a deployed
+system would score. It trains a detector inside each outer fold and crops each test patient at
+the detector's top box. The classifiers stay unchanged.
+
+### Open-data WLE encoder
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_open_pretraining_dark.png">
+  <img alt="Experiment 83: continued DINO pretraining of DINOv2 ViT-L/14 on HyperKvasir and REAL-Colon" src="docs/figures/arch_open_pretraining.png">
+</picture>
+
+GutCore, the best WLE encoder, does not publish its pretraining set, so it could contain CAD-SEL
+images. Experiment 83 builds a WLE encoder that cannot: DINOv2-L, pretrained further on public
+colonoscopy data only.
+
+## Results in brief
+
+**Protocol.** Nested patient-level 5-fold cross-validation with a 20% inner select split. Seeds
+42, 123 and 7 are combined into 3-seed ensembles. Comparisons use a paired patient-level bootstrap
+with Holm correction. 454 of 455 NETs are rectal, so rectal patients are always reported
+separately.
+
+| Task | Best model | All patients | Rectal patients |
+|---|---|---|---|
+| Binary | GutCore WLE + USFM EUS two-tower, warm start | AUROC 0.943, bal. acc. 0.860 | AUROC 0.871, bal. acc. 0.733 |
+| Binary | GutCore WLE alone | AUROC 0.927, bal. acc. 0.854 | AUROC 0.818, bal. acc. 0.706 |
+| Subtype | GutCore WLE alone | bal. acc. 0.563 | 0.457 |
+| Subtype, EUS patients | Late GutCore + USFM + echo | bal. acc. 0.601 | 0.536 |
+
+Sources: `experiments/results/62_gutcore_finetuned/`, `74_eus_echo_features/finetuned/` and
+`84_selection_bias/`. The charts and held-out-centre results are in the
+[`main` README](../../tree/main#results).
+
+- **The encoder's pretraining domain matters most.** GutCore (a ViT-L/14 pretrained on GI
+  endoscopy images) beats DINOv3 ViT-S and a size-matched DINOv2-L.
+- **EUS helps inside the rectum.** The two-tower beats GutCore alone there: AUROC 0.871 vs 0.818,
+  Holm p 0.006. Across all patients, the gain is not significant.
+- **Separately trained models beat joint training for subtype.** Learned fusion operators,
+  auxiliary losses, OGM-GE, alignment and balanced softmax did not beat the plain recipe.
+- **Detection reproduction.** Under patient-level splits, the dataset paper's multi-class AP@0.5
+  does not reproduce: MobileNet WLE scores 0.410 vs the paper's 0.882. NET detection does reproduce,
+  within 0.06–0.09. MobileNet-320 scores 0.381 on held-out patients but 0.853 on its own training
+  split, close to the paper's 0.864, which points to an image-level split in the paper (FINDINGS §3).
+
+## Is it leak-free?
+
+Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PAPER_PACK.md).
+
+- **Verified clean.** Patient-level splits were reconstructed from the raw roster. They match all
+  1,351 prediction archives and all 1,980 recorded folds. Class weights come from fit patients
+  only, and checkpoints and early stopping come from the select split. Warm starts load runs with
+  the same seed and fold. No duplicate frames cross patients. Rescoring reproduces every recorded
+  fold score of the ViT runs.
+- **Leaky analyses, flagged and replaced.** Five analyses leak: 52's stacked image + clinical
+  combiner, the fitted operating points and calibration in 50/52/80, the 78 predicted-crop
+  classifier, 79's transductive centre adaptation, and the 65/69 referral quotas. Each has a
+  leak-free replacement or is reported as exploratory.
+- **Design-selection bias (84).** Picking the best design on the same cohort inflates scores
+  slightly. Re-picking the winner on bootstrap resamples and scoring it on the patients left out
+  costs 0.003 binary AUROC, 0.012 binary balanced accuracy and 0.034 subtype balanced accuracy.
+  The binary ranking is stable; the subtype "best design" is partly noise.
+- **Annotated boxes (82).** The trained detector reaches a mean top-box IoU of 0.772 on WLE and
+  0.681 on EUS. On WLE, predicted boxes change nothing. EUS subtype does depend on the annotated
+  boxes. For the best subtype ensemble, EUS patients drop from 0.601 to 0.552 (Holm 0.018) and
+  rectal patients from 0.536 to 0.448 (Holm 0.010).
+
+## Rounds 6 and 7 (December 2026)
+
+| Lead | Result |
+|---|---|
+| Balanced softmax on fine-tuned GutCore (66) | Subtype 0.528 vs 0.563 with weighted cross-entropy (Holm 0.25): no gain |
+| Hierarchical balanced softmax (66) | 0.561 vs 0.563. NET G2 recall 11/44 vs 7/44, not significant (Holm 0.29) |
+| Lesion detector per outer fold (82) | WLE needs no boxes; EUS subtype does (above) |
+| HyperKvasir-pretrained DINOv2-L, frozen (83, 59) | Beats the released DINOv2-L on subtype: 0.471 vs 0.394 (Holm 0.006). Still below GutCore: binary AUROC 0.847 vs 0.920 (Holm < 0.001) |
+| **Round 7, running** | Fine-tunes the HyperKvasir encoder inside the two-tower (34). Continues its pretraining on HyperKvasir + REAL-Colon (83). Adds a released DINOv2-L control. Results will be added here |
+
+Sources: `experiments/results/66_finetuned_leads/`, `82_lesion_detector/` and
+`59_endoscopy_towers/hkv_dinov2_l/`.
+
+## Experiment index
+
+Each script is `experiments/src/NN_*.py` and writes to `experiments/results/NN_*`. † marks the
+analyses that the audit found leaky. They are kept for the record and are not cited as clean.
+
+| Range | Topic | Scripts |
+|---|---|---|
+| 01–25 | Dataset audit and detection | Confounds, low-level probes, lesion vs background, cross-centre, split leakage (01–06). Mitigations, detector reliance, size matching, hard negatives, seed noise (07–11). Adversarial site removal, box blur, channel attention (12–16). SVM counterfactual, leave-one-centre-out (17–18). Size levers, GAN copy-paste, TFA, Center-3 checks, JTT, ensembling (19–25) |
+| 26–33 | Classifiers (Track A) and YOLO (Track B) | Leaderboard, counterfactual, TTA, multi-seed ensembles, fusion (26, 27, 30, 32, 33). YOLO export and evaluation (28, 29, 31) |
+| 34–48 | Two-tower model | **34 trainer**, multi-seed ensembles (35), counterfactual inputs (36), frame TTA (37), nested classifier fusion (38). Backbone table, split audit (39–40). **41 OOF predictions and exact rescoring**, confusion matrices (42), explainability (43), **44 statistics**, DINOv3 parity (45). External datasets (46–47), loss curves (48) |
+| 49–58 | Phase 1 | Clinical baseline (49), subgroups (50†), **51 condition registry and comparisons**, image + clinical (52†). Alignment and offline augmentation (53), fusion operators (54), leads (55), logit adjustment (56), cohort table (57), all-frames rescore (58) |
+| 59–80 | Encoders and leads | WLE towers (59), fusion methods (60), balanced softmax (61), **62 fine-tuned GutCore**, clinical fusion (63), hierarchical subtype (64), selective classification (65†), fine-tuned leads (66), ultrasound towers (67), DIET-CP (68). WLE-first cascade (69†), centre transfer (70), encoder combination (71), WiSE-FT (72), distillation (73), **74 echo features**, four-class (75). EUS context crop (76), radiomics (77), predicted boxes (78†), site erasure (79†), conformal (80†) |
+| 81–85 | Reporting and audit | README charts (81), **82 lesion detector**, **83 open-data pretraining**, **84 design-selection bias**, 85 architecture diagrams |
+
+## Reproducing
+
+### Setup
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128   # or your CUDA build
+pip install -r requirements.txt
 ```
 
-The `cu128` index is required for Blackwell (RTX 50-series, `sm_120`) GPUs. Drop
-the `--index-url` for CPU or an older CUDA runtime.
+On Windows, run `windows\setup.ps1` once, then `. .\windows\env.ps1` in each PowerShell window.
 
-`CAD-SEL-Dataset/` is expected next to this README, with the layout shipped on
-figshare:
+**Data.** Download CAD-SEL from figshare (see the dataset paper) and set
+`CADSEL_DATA_ROOT=/path/to/CAD-SEL-Dataset`.
 
-```
-CAD-SEL-Dataset/
-├── Images/Center-{1..6}/{WLE,EUS}-Set/<Subtype>/<Patient>/<n>.tiff
-├── Labels/Center-{1..6}/{WLE,EUS}-Set/<Subtype>/<Patient>/<n>.txt
-└── metadata.xlsx
-```
+**Weights.** None are redistributed here.
 
-## Usage
+| Encoder | Source | Setup |
+|---|---|---|
+| GutCore | Hugging Face `SMC-GutX/GutCore` (gated; PolyForm Noncommercial) | `CADSEL_GUTCORE_WEIGHTS`, `CADSEL_GUTCORE_SRC` |
+| USFM | github.com/openmedlab/USFM (CC BY-NC 4.0) | `usfm_latest.pth` in `CADSEL_US_WEIGHTS` |
+| DINOv3, DINOv2 | Hugging Face `facebook/dinov3-*` (gated), timm `vit_large_patch14_dinov2.lvd142m` | downloaded on first use |
+| HyperKvasir DINOv2-L | built by `83_open_endoscopy_pretraining download` then `pretrain` | `CADSEL_HKV_WEIGHTS=<teacher_backbone.pt>` |
 
-```powershell
-# Verify the dataset against Table 2 / Fig 3
-.\.venv\Scripts\python.exe -m cadsel.describe
+### Train and score
 
-# One configuration
-.\.venv\Scripts\python.exe -m cadsel.train --model fasterrcnn_mobilenet --modality WLE --task multiclass --epochs 100
+```bash
+COMMON="--dataset cadsel --freeze partial --fusion gated --lesion-crop --epochs 100 \
+        --early-stop-patience 20 --inner-val-fraction 0.2"
 
-# The full 16-run grid, then render Tables 4 and 5
-.\.venv\Scripts\python.exe -m cadsel.run_all --epochs 100
-.\.venv\Scripts\python.exe -m cadsel.report
+# single-modality runs, then the warm-started two-tower (per task and seed)
+python -m experiments.src.34_joint_fusion_train $COMMON --task binary --seed 42 --backbone gutcore_vitl14 --modalities WLE
+python -m experiments.src.34_joint_fusion_train $COMMON --task binary --seed 42 --backbone usfm_vitb16 --modalities EUS
+python -m experiments.src.34_joint_fusion_train $COMMON --task binary --seed 42 \
+       --backbone gutcore_vitl14 --eus-backbone usfm_vitb16 --warm-start
 
-# Fig 4-style qualitative panel
-.\.venv\Scripts\python.exe -m cadsel.visualize --checkpoint runs/fasterrcnn_mobilenet__WLE__binary/best_model.pth
-```
-
-Per-run artefacts land in `runs/<model>__<modality>__<task>/`
-(`best_model.pth`, `history.json`, `result.json`, `split.json`); aggregate
-tables land in `results/`.
-
-### Performance levers
-
-Additive, opt-in flags from a literature review of small-object/imbalanced
-detection techniques (see `experiments/README.md`), targeting the confirmed
-small-lesion AP gap (0.47 / 0.66 / 0.76 by size tertile) and the 112-vs-1611
-class imbalance. All default off; none change existing runs unless passed.
-
-```powershell
-.\.venv\Scripts\python.exe -m cadsel.measure_anchors   # inspect recommended anchor sizes first
-
-.\.venv\Scripts\python.exe -m cadsel.train --model fasterrcnn_mobilenet_320 --modality WLE --task multiclass `
-    --auto-anchors --rpn-fg-iou-thresh 0.6 --box-fg-iou-thresh 0.5 --box-bg-iou-thresh 0.4 `
-    --input-mode torchvision --multiscale-sizes 256,320,384 `
-    --rfs-threshold 0.2 --ema --ema-decay 0.999
+python -m experiments.src.41_two_tower_ablation_bargraphs --score-only --variants   # OOF predictions, exact rescore
+python -m experiments.src.51_phase1_comparisons                                     # all registered conditions
+python -m experiments.src.84_selection_bias                                         # design-selection bias
+python -m experiments.src.85_architecture_diagrams                                  # the figures above
 ```
 
-- `--auto-anchors` — replaces torchvision's COCO-tuned RPN anchor sizes with
-  ones clustered (IoU k-means) from this run's own training box-size
-  distribution (`cadsel/anchors.py`). `cadsel.measure_anchors` reports the
-  per-modality/per-resolution recommendation without training anything.
-- `--rpn-fg-iou-thresh` / `--rpn-bg-iou-thresh` / `--box-fg-iou-thresh` /
-  `--box-bg-iou-thresh` — lower torchvision's 0.7/0.3/0.5/0.5 defaults; small
-  boxes rarely reach high IoU with any anchor from discretisation alone,
-  independent of anything visual.
-- `--multiscale-sizes 256,320,384` — random per-image scale during training
-  (only meaningful with `--input-mode torchvision`, since `reference` mode
-  has already resized every image to one fixed size before the transform
-  runs). Content-preserving, unlike `scale_crop`/`copy_paste` — a candidate
-  for the augmentations that measurably backfire on EUS.
-- `--rfs-threshold 0.1-0.3` — Repeat Factor Sampling (`cadsel/data.py`'s
-  `RepeatFactorSampler`): oversamples *images* containing an
-  under-threshold-frequency class, the image-level complement to the
-  existing per-box class-weighted loss.
-- `--ema` / `--ema-decay` — tracks an EMA of the weights (`torch.optim.swa_utils`);
-  evaluation and checkpointing use the averaged weights instead of the raw
-  ones once enabled.
-- `cadsel.evaluate_tta --checkpoint ... --scales 480,640,800` — multi-scale
-  Weighted Boxes Fusion at inference time (`cadsel/tta.py`), reported against
-  the checkpoint's own single-scale baseline. Inference-only; needs a
-  checkpoint trained with `--input-mode torchvision`.
-
-A second, moderate-cost batch (Tier 2 of the literature review):
-
-- `--loss-fn seesaw --seesaw-p 0.8` — Seesaw Loss (Wang et al. 2021) in place
-  of the paper's static inverse-frequency class weighting: tracks *cumulative*
-  per-class counts as training progresses and damps how much a frequent
-  class's logit suppresses a rarer one's, adapting instead of using a fixed
-  pre-training snapshot. Mutually exclusive with `--no-class-weights`, which
-  only applies to the default `weighted_ce`.
-- `--augment flip,color,rotate,speckle_noise,ultrasound_gain` — two
-  physically-motivated EUS augmentations (`cadsel/data.py`): multiplicative
-  speckle noise and a depth-dependent gain gradient (simulating
-  time-gain-compensation), replacing the content-altering augmentations that
-  measurably backfire on EUS. Opt these in only for `--modality EUS` runs.
-- `cadsel.finetune_rare --checkpoint ... --epochs 10` — TFA-style two-stage
-  fine-tuning: freezes everything except the box predictor and briefly
-  fine-tunes on a class-balanced subset that oversamples the rarest classes
-  (`cadsel/finetune_rare.py`), run against an already-trained checkpoint.
-- `--backbone-weights PATH` — loads a raw `state_dict` into the backbone
-  (`cadsel/models.py::load_backbone_weights`) in place of COCO pretraining,
-  for a domain-specific backbone (e.g. RadImageNet for EUS, an in-domain
-  endoscopy self-supervised checkpoint for WLE). This provides the loading
-  mechanism only — no specific third-party weights are bundled or fetched;
-  find and convert them yourself, then point this flag at the resulting file.
-  Reports matched/missing/unexpected key counts so an incompatible file is
-  obvious immediately rather than silently loading nothing.
-
-A third batch (Tier 3 — architecture-level; see `FINDINGS.md` §5c for why the
-other two Tier-3 items, cross-modal domain adaptation and paired dual-modality
-fusion, were skipped rather than implemented):
-
-- `--model fcos_resnet50` — an anchor-free detector (FCOS, via torchvision's
-  own implementation) as an alternative to the Faster R-CNN family.
-  `--auto-anchors`/IoU-threshold flags/`--loss-fn` don't apply to it (flagged
-  with a NOTE if passed). **Needs a much lower learning rate than the other
-  models' default** — `--learning-rate 1e-4 --warmup-iters 0` trained stably
-  in testing; the default 1e-3 makes it diverge within ~1 epoch (a WARNING
-  fires if you forget).
-- `cadsel.train_lesion_gan --modality EUS --epochs 300` trains a small
-  class-conditional GAN on real lesion crops (`cadsel/lesion_gan.py`); then
-  `cadsel.train --augment ...,copy_paste --copy-paste-source generated
-  --lesion-gan-checkpoint runs/lesion_gan_EUS_multiclass.pth` pastes
-  synthetic lesions instead of real ones cropped from other patients. This is
-  a small, tractable prototype (not a diffusion model) — EUS's rarest class
-  has only ~64 real crops to train the generator on, so treat generated
-  patches with real skepticism until you've looked at some.
-
-### Multimodal (WLE + EUS)
-
-The paper's baselines are unimodal. This is a two-stage multimodal system: a joint
-modality-conditioned detector, then a patient-level fusion head. See FINDINGS.md
-§5b for what the data does and does not allow — in particular, the per-modality
-baseline splits leak across modalities and cannot be used as the comparison.
-
-```powershell
-# Pre-flight: split integrity, per-modality normalisation, conditioning. Run first.
-.\.venv\Scripts\python.exe -m cadsel.verify_joint
-
-# The grid in dependency order: shared-split baselines -> blind control -> conditioned
-.\.venv\Scripts\python.exe -m cadsel.run_multimodal --epochs 100 --early-stop-patience 15
-
-# Stage 2: patient-level fusion, 5-fold CV, four ablations
-.\.venv\Scripts\python.exe -m cadsel.train_fusion `
-    --checkpoint runs_joint\joint_film__fasterrcnn_mobilenet__multiclass\best_model.pth
-
-.\.venv\Scripts\python.exe -m cadsel.report        # writes results/MULTIMODAL.md too
-```
-
-### Separate per-modality backbones (alternative to FiLM conditioning)
-
-Stage 1 above shares one backbone across both modalities (with per-modality
-FiLM conditioning) — a deliberate choice given only 421 EUS patients. The
-alternative: two independent detectors, one per modality, each with its own
-backbone — e.g. an ultrasound-domain-pretrained backbone for EUS specifically,
-so it needs less task data to be useful instead of more.
-
-```powershell
-# one-time: convert Lab-Rasool/RadImageNet's ResNet50 to torchvision's key convention
-.\.venv\Scripts\python.exe -m cadsel.convert_radimagenet_weights
-
-# train two independent detectors -- both must use a ResNet50-family model
-# (fasterrcnn_resnet / fasterrcnn_resnet50_fpn_v2) for the RadImageNet backbone
-# to be architecture-compatible, and must share --img-size/--input-mode
-.\.venv\Scripts\python.exe -m cadsel.train --model fasterrcnn_resnet --modality WLE --task multiclass `
-    --run-name wle_resnet_backbone
-.\.venv\Scripts\python.exe -m cadsel.train --model fasterrcnn_resnet --modality EUS --task multiclass `
-    --backbone-weights runs\radimagenet_resnet50.pth --run-name eus_radimagenet_backbone
-
-# Stage 2 fusion over the two separate checkpoints instead of one joint model
-.\.venv\Scripts\python.exe -m cadsel.train_fusion `
-    --checkpoint-wle runs\wle_resnet_backbone\best_model.pth `
-    --checkpoint-eus runs\eus_radimagenet_backbone\best_model.pth
-```
-
-`cadsel/fusion.py::extract_features` accepts either one shared model (the
-original Stage 1 path, unchanged) or a `{"WLE": model, "EUS": model}` dict,
-routing each modality's frames to its own detector. Verified end-to-end in
-this session (RadImageNet backbone loaded with 0 missing/unexpected keys;
-full extraction + all 4 fusion ablations ran cleanly) — no training results
-yet, and there's no shared-backbone multimodal baseline run yet either to
-compare against (see `FINDINGS.md` §8 item 0).
-
-Multimodal runs land in `runs_joint/`, kept apart from `runs/` so a shared-split
-baseline can never overwrite a Table 4 row (`report._index` requires the canonical
-`model__modality__task` name for exactly this reason).
-
-Joint runs print per-modality AP every epoch, since a pooled number would hide a
-model that helps WLE by trading EUS away:
-
-```
-  epoch  12/100  train_loss=0.4102  val_loss=0.5013  macroAP=0.4551  [EUS=0.4580  WLE=0.4522]  F1=0.6104  lr=1.00e-03  (128s) *
-```
-
-Every epoch prints one flushed line, so progress is visible live:
-
-```
-  epoch  12/100  train_loss=0.3418  val_loss=0.4127  AP@0.5=0.7264  P=0.7810  R=0.8033  F1=0.7920  lr=1.00e-03  (85s) *
-```
-
-A trailing `*` marks a new best AP@0.5 (that epoch's weights are checkpointed).
-Add `--no-progress` to drop the tqdm bars but keep these lines — useful when
-redirecting to a log file:
-
-```powershell
-.\.venv\Scripts\python.exe -u -m cadsel.run_all --epochs 100 --no-progress 2>&1 | Tee-Object runs\grid.log
-```
-
-## Runtime
-
-Measured on an RTX 5060 Laptop (8 GB) with 16 CPU threads, AMP on, steady-state
-seconds per epoch (the first epoch of each run adds ~3-4 min of worker start-up,
-cuDNN autotuning and one-off weight downloads):
-
-| Model | img | batch | WLE s/epoch | EUS s/epoch |
-| --- | --- | --- | --- | --- |
-| `fasterrcnn_resnet` | 640 | 4 | 181 | ~135 |
-| `fasterrcnn_resnet50_fpn_v2` | 640 | 4 | ~215 (est.) | ~160 (est.) |
-| `fasterrcnn_mobilenet` | 640 | 8 | 85 | ~63 |
-| `fasterrcnn_mobilenet_320` | 320 | 16 | ~55 | 40 |
-
-One epoch across all 16 runs is roughly **31 min** of serial GPU time.
-
-### Running two at once
-
-A single run does not saturate the GPU, so two concurrent runs are nearly free.
-Measured, pairing `fasterrcnn_resnet`/WLE with `fasterrcnn_mobilenet_320`/EUS at
-`--num-workers 6` each:
-
-| Run | Serial s/epoch | Paired s/epoch |
-| --- | --- | --- |
-| `fasterrcnn_resnet` WLE | 181 | 182-189 |
-| `fasterrcnn_mobilenet_320` EUS | 40 | 40-67 |
-
-The heavy run lost ~4%. Peak VRAM leaves room for it — 2.58 GiB (ResNet),
-3.34 (ResNet-v2), 1.43 (MobileNet), 1.72 (MobileNet-320) against 8 GiB total.
-
-Two is the practical limit: three runs need 3 x 5 workers on 16 threads and two
-640 px ResNets already occupy ~5.9 GiB. Pair one 640 px ResNet with one
-MobileNet rather than stacking both ResNets, and drop `--num-workers` to 6 so
-the two processes do not oversubscribe the CPU.
-
-Split the grid into two balanced streams by cost (~940 s/epoch each):
-
-```powershell
-# stream 1
-.\.venv\Scripts\python.exe -u -m cadsel.run_all --models fasterrcnn_resnet50_fpn_v2 fasterrcnn_mobilenet_320 `
-    --epochs 60 --early-stop-patience 12 --num-workers 6 --no-progress 2>&1 | Tee-Object runs\stream1.log
-
-# stream 2, in a second terminal
-.\.venv\Scripts\python.exe -u -m cadsel.run_all --models fasterrcnn_mobilenet fasterrcnn_resnet `
-    --epochs 60 --early-stop-patience 12 --num-workers 6 --no-progress 2>&1 | Tee-Object runs\stream2.log
-
-# then merge both into the tables
-.\.venv\Scripts\python.exe -m cadsel.report
-```
-
-Both streams write into the same `runs/` tree under distinct run names, and
-`cadsel.report` picks up whatever is finished.
-
-### Grid cost
-
-| Epochs | Serial | Two streams |
-| --- | --- | --- |
-| 100 (reference default) | ~53 h | ~31 h |
-| 60 | ~32 h | ~19 h |
-| 30 | ~17 h | ~10 h |
-| 20 | ~11 h | ~7 h |
-
-Add roughly 4 min of start-up per run (worker spin-up and cuDNN autotuning);
-`--early-stop-patience` typically cuts the totals well below these ceilings.
-
-TIFF decoding, not the GPU, is the bottleneck for the lighter models — a decode
-plus resize costs ~26 ms/image against ~28 s of GPU time per MobileNet-320
-epoch. `--num-workers` defaults to `min(8, cores/2)`.
+`--inner-val-fraction` is required. Pass 0.2 for the nested protocol; 0 only reproduces the legacy
+runs whose scored fold also picked the checkpoint. Comparison scripts run on CPU from the
+committed predictions.
 
 ## Layout
 
-| File | Purpose |
-| --- | --- |
-| `cadsel/config.py` | Paths, class schemes, detector registry, normalisation stats |
-| `cadsel/data.py` | Manifest building, patient-level splits, dataset, augmentation |
-| `cadsel/models.py` | The four detectors + class-weighted ROI classification loss |
-| `cadsel/metrics.py` | AP@0.5 (VOC all-point), precision, recall, F1 |
-| `cadsel/engine.py` | Train / evaluate loops |
-| `cadsel/train.py` | Single-run CLI (`--joint-split` for a shared-split baseline) |
-| `cadsel/run_all.py` | The 16-run grid |
-| `cadsel/report.py` | Table 4 / Table 5 + multimodal rendering |
-| `cadsel/describe.py` | Table 2 / Fig 3 reproduction |
-| `cadsel/visualize.py` | Fig 4 reproduction |
-| `cadsel/train_joint.py` | Joint WLE+EUS detector (Stage 1) |
-| `cadsel/fusion.py` | Patient-level two-stream fusion head (Stage 2) |
-| `cadsel/train_fusion.py` | Stage 2 training, 5-fold CV + ablations |
-| `cadsel/run_multimodal.py` | The multimodal grid, in dependency order |
-| `cadsel/verify_joint.py` | Pre-flight checks for the multimodal pipeline |
-| `cadsel/measure_stats.py` | Per-modality normalisation statistics |
-
-## Reproduction choices
-
-**Label space.** The paper describes five subtypes (`NET_G1`, `NET_G2`,
-`Leiomyoma`, `Lipoma`, `NonNeoplasm`), but the released bounding-box annotations
-use **four** class ids — `0 = NET` (G1 and G2 collapsed), `1 = Leiomyoma`,
-`2 = Lipoma`, `3 = NonNeoplasm`. The multi-class detection task therefore has
-four foreground classes; NET grade is preserved as directory metadata and is
-used to stratify the split. The binary task maps `{1,2,3} → non-NET`.
-
-**Patient-level splits.** Assignment is by patient, never by image, as the
-paper's Usage Notes require. Splits are stratified by subtype so every class is
-represented in validation; `--folds K` switches to stratified patient-level
-K-fold. The realised split is written to `split.json` for every run.
-
-**Class weighting.** Weights are inversely proportional to per-class box
-frequency in the training split and normalised to sum to the number of
-foreground classes, matching `calculate_class_weights` in the authors'
-repository. They are applied to the ROI-head classification loss by installing a
-weight-aware `fastrcnn_loss`; the box-regression term is left identical to
-torchvision's.
-
-**Optimisation.** AdamW at lr 1e-3, `ReduceLROnPlateau(patience=5, factor=0.5)`
-on validation loss, gradient-norm clipping at 1.0, COCO-pretrained backbones,
-model selection on best validation AP@0.5 — all following the reference
-repository. Batch sizes default to 4/4/8/16 across the four detectors to fit an
-8 GB GPU (the reference used 16 throughout); override with `--batch-size`.
-
-**Epoch budget.** The reference README trains for 100 epochs, and that remains
-the default. Because every run checkpoints on best validation AP@0.5, training
-longer only costs time, never accuracy — so the cheaper route is
-`--epochs 60 --early-stop-patience 12`, which halts a run once validation AP has
-not improved for 12 epochs. With `ReduceLROnPlateau(patience=5)` the first LR cut
-lands around epoch 6-15, and fine-tuning COCO-pretrained detectors on ~2,200
-images normally settles well before 60. Treat that as a planning heuristic, not
-a measured convergence point for this dataset.
-
-One addition: a linear LR warmup over the first epoch (`--warmup-iters`,
-default 500, capped at one epoch). Without it, AdamW at 1e-3 on a randomly
-initialised box predictor spikes the first-epoch loss by an order of magnitude
-(4.97 vs 0.61 measured on `fasterrcnn_mobilenet_320`/EUS/binary) and converges
-to a worse epoch-3 AP. Pass `--warmup-iters 0` for the unmodified reference
-schedule.
-
-**Metrics.** AP@0.5 is VOC all-point interpolation over *all* detections, which
-is the standard definition. The reference implementation instead scores only
-detections above the 0.5 confidence threshold, which truncates the PR curve; that
-variant is reported alongside as `AP@0.5_conf`. Precision, recall and F1 use the
-paper's formulas at IoU 0.5 and confidence 0.5, micro-averaged over classes.
-
-**Training resolution.** The paper does not state one. It reports only the
-native image sizes — 362 x 290 to 1920 x 1080, median 1160 x 1008, with "no
-resizing, resampling, color normalization, or contrast enhancement" applied to
-the released files. The training resolution therefore comes from the reference
-repository, whose `--img_size` defaults to **640** for all four models. That
-value is not the whole story: the reference passes its 640 x 640 tensors to the
-torchvision detector, whose internal `GeneralizedRCNNTransform` resizes a second
-time — to min side 800 for the ResNet variants, and min 320 / max 640 for the
-`_320` model. Here the internal transform is pinned to `--img-size` so the
-network sees exactly that: 640 px for three models and 320 px for
-`fasterrcnn_mobilenet_320`, which matches both its effective reference input and
-the architecture's intent. Pass `--img-size 640` to put every model on 640.
-
-**Input pipeline.** `--input-mode reference` (default) resizes to a square
-`--img-size` and normalises with the CAD-SEL channel statistics from the authors'
-dataloader, with the detector's internal transform neutralised so normalisation
-happens exactly once. The reference code leaves torchvision's transform active
-on top of its own normalisation, i.e. normalises twice; that is treated here as
-unintended. `--input-mode torchvision` hands raw `[0, 1]` images to the detector
-and lets its built-in transform resize and normalise.
-
-**Augmentation.** Horizontal flip, brightness/contrast/saturation jitter and
-±15° rotation with box recomputation, each at p=0.5 on the training split,
-mirroring the reference dataloader.
-
-## Verification
-
-`python -m cadsel.describe` reproduces Table 2 **exactly** — all 14 patient and
-image counts across both modalities, and 4,912 images in total. Fig 3 matches on
-mean age (52.0 y), sex (51.3% male / 48.7% female) and location (rectum 81.4%).
-The only divergence is the lesion-size histogram: this code bins `0.5-1 cm` as
-`0.5 < s <= 1.0`, giving 59.8% against the paper's 54%, so the paper evidently
-treats exactly-1.0 cm lesions as `1-2 cm`. Nothing downstream depends on it.
+```
+cadsel/                    data, patient splits, two-tower model, fusion heads, detectors (models.py)
+experiments/src/           numbered experiments 01–85 (see the index above)
+experiments/results/       run JSONs (cluster_runs/), OOF predictions (41_…/oof/), every comparison table
+docs/figures/              README charts and architecture diagrams (PNG, plus SVG and PDF for the diagrams)
+docs/DETECTION_REPRODUCTION.md   the detection-baseline guide (the old README)
+paper/PAPER_PACK.md        paper-ready numbers with their sources
+FINDINGS.md, SHORTCUT_LEARNING.md, MODELS_TESTED.md   the detection and shortcut campaigns
+runs*/, plots/, results/, report/   archived detector and classifier outputs (01–33)
+```
 
 ## Caveats
 
-The paper does not state the validation-split ratio, fold count, or random seed,
-and the authors' published splits were not available, so absolute numbers will
-not match published values exactly. `results/REPORT.md` prints the reproduction
-and the published figures side by side with deltas, so the comparison is
-explicit.
-
-Table 4 reports a single AP@0.5 per model/modality, i.e. the mean over the
-foreground classes. With four classes here rather than the five subtypes named
-in the text, and with the rare classes (Leiomyoma has only 137 WLE / 79 EUS
-images) dominating that mean, the multi-class AP is sensitive to which patients
-land in validation. The binary task is far more stable.
+- **Annotated boxes.** EUS subtype results depend on them (82). WLE results do not.
+- **Same-cohort design choice.** The final recipe was chosen on CAD-SEL itself (84). A
+  confirmatory claim needs a new cohort.
+- **GutCore pretraining overlap.** It is not published, so overlap with CAD-SEL is unverified. The
+  open-data encoder (83) is the check.
+- **Small classes.** The held-out centres have 3 NET G2, 6 leiomyoma and 5 non-neoplastic
+  patients, so subtype results there are descriptive.
+- **Licences.** GutCore and USFM are licensed for non-commercial use only.

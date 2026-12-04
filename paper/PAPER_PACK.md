@@ -589,7 +589,7 @@ An independent audit (Codex) was followed by a second pass that added the round-
 
 **Inflation that is not leakage:**
 - **Design selection (experiment 84, `experiments/results/84_selection_bias/`).** The candidate set is every nested design scored on all 641 patients at 3 seeds: 42 binary and 45 subtype candidates. The bootstrap picks the winner on resampled patients and scores it on the patients left out. It gives:
-  - Binary AUROC: about 0.003 below the full-data winner (two-tower GutCore + USFM, 0.944); its lead is 0.010.
+  - Binary AUROC: about 0.003 below the full-data winner (two-tower GutCore + USFM, 0.943); its lead is 0.010.
   - Binary balanced accuracy: about 0.012 below (0.860).
   - Subtype balanced accuracy: about 0.034 below (GutCore WLE, 0.564; the top two designs differ by 0.003).
   - On rectal patients the selected design scores 0.865 / 0.708 / 0.416, against the full-data winner's 0.871 / 0.734 / 0.457.
