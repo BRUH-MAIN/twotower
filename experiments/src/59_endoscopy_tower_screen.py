@@ -127,6 +127,9 @@ TOWERS = {
     # round-6 lead 4 (Claude, 2026-12-03): DINOv2-L + continued DINO pretraining on HyperKvasir (83)
     "hkv_dinov2_l": {"name": "hkv_dinov2_vitl14", "img": 336, "env": "CADSEL_HKV_WEIGHTS",
                      "build": build_hkv_dinov2_l, "norm": IMAGENET},
+    # round 7 (Claude, 2026-12-04): hkv continued on HyperKvasir + REAL-Colon frames (83 --init)
+    "hkvrc_dinov2_l": {"name": "hkvrc_dinov2_vitl14", "img": 336, "env": "CADSEL_HKVRC_WEIGHTS",
+                       "build": build_hkv_dinov2_l, "norm": IMAGENET},
 }
 # GutCore at 34's 224 px (RoPE, so any multiple of the patch size works): can the
 # two-tower model, whose USFM EUS tower is fixed at 224, fine-tune it at 224?

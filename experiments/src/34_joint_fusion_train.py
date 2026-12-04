@@ -593,11 +593,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "the WLE tower's)")
     p.add_argument("--unfreeze-last-n", type=int, default=4,
                     help="ViT towers with --freeze partial: trainable transformer blocks from the end")
-    p.add_argument("--inner-val-fraction", type=float, default=0.0,
-                    help="> 0: leak-free nested protocol -- this share of each outer-train fold "
-                         "becomes the select set (checkpoint, LR plateau, early stop) and the "
-                         "outer fold is only ever scored. 0 (default): the original protocol, "
-                         "where the scored fold also picks the checkpoint.")
+    p.add_argument("--inner-val-fraction", type=float, default=None,
+                    help="required. > 0 (0.2 for every reported result): leak-free nested protocol -- this "
+                         "share of each outer-train fold becomes the select set (checkpoint, LR plateau, early "
+                         "stop) and the outer fold is only ever scored. 0: the original protocol, where the "
+                         "scored fold also picks the checkpoint; only to reproduce legacy runs. No default, so "
+                         "the legacy protocol is never used by omission (leakage audit, 2026-12-04).")
     p.add_argument("--n-splits", type=int, default=5)
     p.add_argument("--max-folds", type=int, default=None, help="stop after this many folds (smoke tests)")
     p.add_argument("--seed", type=int, default=42)
@@ -641,6 +642,9 @@ def patient_centres(samples) -> dict[str, str]:
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.inner_val_fraction is None:
+        raise SystemExit("--inner-val-fraction is required: 0.2 for the nested protocol, 0 only to reproduce "
+                         "legacy runs whose scored fold also picked the checkpoint")
     args.spec = get_spec(args.dataset)
     args.mods = (list(args.spec.modalities) if args.modalities is None
                  else [m for m in args.spec.modalities if m in args.modalities.split(",")])

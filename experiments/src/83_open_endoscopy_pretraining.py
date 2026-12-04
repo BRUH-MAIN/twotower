@@ -23,6 +23,19 @@ the last blocks with the DINO objective on the new domain):
     python -m experiments.src.83_open_endoscopy_pretraining download
     python -m experiments.src.83_open_endoscopy_pretraining pretrain --epochs 10
 Evaluate with 59: ``CADSEL_HKV_WEIGHTS=<teacher_backbone.pt> ... 59 --tower hkv_dinov2_l``.
+
+Round 7 (Claude, 2026-12-04): more open data. REAL-Colon (Biffi et al., Sci Data 2024,
+doi:10.1038/s41597-024-03359-0; figshare 22202866, CC BY 4.0): 60 full colonoscopy videos, 2.7M frames,
+from four clinical studies (Europe, Japan, USA). Its 946 GB are one tar.gz per video, and figshare serves
+~1.3 MB/s per connection, so ``download-realcolon`` streams each archive and keeps only its first
+``--per-video`` frames. The archives store frames in shuffled order, so that prefix is a random sample of
+the video. Frames are resized to a ``--short-side`` of 448 px. ``pretrain --roots A B --init RESUME``
+then continues the HyperKvasir run on the union of both datasets.
+
+    python -m experiments.src.83_open_endoscopy_pretraining download-realcolon --per-video 2000
+    CADSEL_HKV_OUT=.../pretrain_rc python -m experiments.src.83_open_endoscopy_pretraining pretrain \
+        --roots <hyperkvasir> <realcolon> --init <hyperkvasir>/pretrain/resume.pt --epochs 6
+Evaluate with 59: ``CADSEL_HKVRC_WEIGHTS=<teacher_backbone.pt> ... 59 --tower hkvrc_dinov2_l``.
 """
 from __future__ import annotations
 
@@ -48,6 +61,8 @@ ROOT = Path(os.environ.get("CADSEL_HKV_ROOT", Path(__file__).resolve().parents[2
 OUT = Path(os.environ.get("CADSEL_HKV_OUT", ROOT / "pretrain"))
 REPO, ZIPS = "SimulaMet-HOST/HyperKvasir", ("hyper-kvasir-unlabeled-images.zip", "hyper-kvasir-labeled-images.zip")
 IMAGENET = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+RC_ROOT = Path(os.environ.get("CADSEL_REALCOLON_ROOT", ROOT.parent / "realcolon"))
+RC_ARTICLE = "https://api.figshare.com/v2/articles/22202866/files?page_size=1000"
 
 
 def download(_args):
@@ -67,9 +82,74 @@ def download(_args):
     print(f"{len(image_list())} images under {ROOT}", flush=True)
 
 
-def image_list():
-    return sorted(str(p) for p in ROOT.rglob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")
-                  and OUT not in p.parents)
+def download_realcolon(args):
+    """Stream each REAL-Colon frames archive and keep its first --per-video frames (shuffled order in the
+    archive, so a random sample), resized to --short-side. One `<video>.done` marker per finished video."""
+    import io
+    import tarfile
+    from concurrent.futures import ThreadPoolExecutor
+
+    import requests
+    RC_ROOT.mkdir(parents=True, exist_ok=True)
+    files = sorted((f for f in requests.get(RC_ARTICLE, timeout=60).json() if f["name"].endswith("_frames.tar.gz")),
+                   key=lambda f: f["name"])[:args.max_videos]
+    print(f"{len(files)} REAL-Colon videos; keeping {args.per_video} frames each", flush=True)
+
+    def one(f):
+        video = f["name"].removesuffix("_frames.tar.gz")
+        done = RC_ROOT / f"{video}.done"
+        if done.exists():
+            return 0
+        out = RC_ROOT / video
+        out.mkdir(exist_ok=True)
+        for attempt in range(5):
+            kept, t0, idx = 0, time.time(), []
+            try:
+                with requests.get(f["download_url"], stream=True, timeout=120) as r:
+                    r.raise_for_status()
+                    with tarfile.open(fileobj=r.raw, mode="r|gz") as tar:
+                        for m in tar:
+                            if not m.isfile() or not m.name.lower().endswith((".jpg", ".jpeg", ".png")):
+                                continue
+                            dst = out / (Path(m.name).stem + ".jpg")
+                            data = tar.extractfile(m).read()
+                            if not dst.exists():
+                                with Image.open(io.BytesIO(data)) as raw:
+                                    im = raw.convert("RGB")
+                                s = args.short_side / min(im.size)
+                                if s < 1:
+                                    im = im.resize((round(im.width * s), round(im.height * s)), Image.BICUBIC)
+                                tmp = dst.with_suffix(".part")
+                                im.save(tmp, "JPEG", quality=90)
+                                tmp.replace(dst)
+                            kept += 1
+                            # <video>_<frame>.jpg; some videos write the frame number as a float (5010.0)
+                            idx.append(float(Path(m.name).stem.rsplit("_", 1)[-1]))
+                            if kept >= args.per_video:
+                                break
+                # spread of the kept frame numbers: a random sample covers the whole video
+                spread = dict(first=min(idx), median=float(np.median(idx)), last=max(idx)) if idx else {}
+                done.write_text(json.dumps({"frames": kept, "seconds": round(time.time() - t0), **spread}))
+                print(f"{video}: {kept} frames, frame numbers {spread} ({time.time() - t0:.0f}s)", flush=True)
+                return kept
+            except Exception as e:  # network drops: restart this video; finished frames are kept
+                print(f"{video}: attempt {attempt + 1} failed: {e!r}", flush=True)
+                time.sleep(30)
+        print(f"{video}: GAVE UP", flush=True)
+        return 0
+
+    with ThreadPoolExecutor(args.workers) as pool:
+        total = sum(pool.map(one, files))
+    n_done = len(list(RC_ROOT.glob("*.done")))
+    print(f"REAL-Colon: {n_done}/{len(files)} videos done, {total} frames this call", flush=True)
+    if n_done < len(files):
+        raise SystemExit("some REAL-Colon videos are missing; rerun to retry them")
+
+
+def image_list(roots=None):
+    roots = [Path(r) for r in roots] if roots else [ROOT]
+    return sorted(str(p) for r in roots for p in r.rglob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")
+                  and OUT not in p.parents and "pretrain" not in p.relative_to(r).parts[:1])
 
 
 class Solarize:
@@ -163,9 +243,9 @@ def pretrain(args):
     np.random.seed(0)
     device = torch.device("cuda")
     OUT.mkdir(parents=True, exist_ok=True)
-    paths = image_list()
+    paths = image_list(args.roots)
     if len(paths) < 100_000 and not args.smoke:
-        raise SystemExit(f"only {len(paths)} images under {ROOT}; run `download` first")
+        raise SystemExit(f"only {len(paths)} images under {args.roots or ROOT}; run `download` first")
     if args.smoke:
         paths = paths[:args.batch * 6]
     loader = DataLoader(MultiCrop(paths), batch_size=args.batch, shuffle=True, drop_last=True,
@@ -187,6 +267,16 @@ def pretrain(args):
     steps_per_epoch, total = len(loader), args.epochs * len(loader)
     start_epoch, step = 0, 0
     resume = OUT / "resume.pt"
+    if args.init and not resume.exists():
+        # continue an earlier run (e.g. HyperKvasir only) on new data: weights, heads and centre carry over;
+        # the optimiser, schedule and epoch count start afresh, and there is no head-only epoch
+        rs = torch.load(args.init, map_location=device, weights_only=False)
+        student.load_state_dict(rs["student"])
+        head.load_state_dict(rs["head"])
+        teacher.load_state_dict(rs["teacher"])
+        teacher_head.load_state_dict(rs["teacher_head"])
+        center = rs["center"]
+        print(f"initialised from {args.init} (its epoch {rs['epoch']})", flush=True)
     if resume.exists():
         rs = torch.load(resume, map_location=device, weights_only=False)
         student.load_state_dict(rs["student"])
@@ -201,7 +291,7 @@ def pretrain(args):
     print(f"{len(paths)} images, {steps_per_epoch} steps/epoch, training blocks {n_frozen}-{depth - 1} + norm "
           f"({sum(p.numel() for p in trainable) / 1e6:.1f}M) after a head-only epoch", flush=True)
     for epoch in range(start_epoch, args.epochs):
-        head_only = epoch == 0
+        head_only = epoch == 0 and not args.init
         for p in trainable:
             p.requires_grad_(not head_only)
         student.train(not head_only)
@@ -256,6 +346,8 @@ def pretrain(args):
                     "teacher_head": teacher_head.state_dict(), "opt": opt.state_dict(), "center": center,
                     "epoch": epoch + 1}, resume)
     (OUT / "done.json").write_text(json.dumps({"epochs": args.epochs, "images": len(paths),
+                                               "roots": [str(r) for r in (args.roots or [ROOT])],
+                                               "init": str(args.init) if args.init else None,
                                                "train_blocks": args.train_blocks, "batch": args.batch,
                                                "backbone_lr": args.backbone_lr, "head_lr": args.head_lr}))
     print("done", flush=True)
@@ -265,6 +357,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("download")
+    rc = sub.add_parser("download-realcolon")
+    rc.add_argument("--per-video", type=int, default=2000)
+    rc.add_argument("--short-side", type=int, default=448)
+    rc.add_argument("--workers", type=int, default=8)
+    rc.add_argument("--max-videos", type=int, default=None, help="smoke tests")
     t = sub.add_parser("pretrain")
     t.add_argument("--epochs", type=int, default=10)
     t.add_argument("--batch", type=int, default=64)
@@ -273,8 +370,10 @@ def main():
     t.add_argument("--head-lr", type=float, default=5e-4)
     t.add_argument("--workers", type=int, default=6)
     t.add_argument("--smoke", action="store_true")
+    t.add_argument("--roots", nargs="+", help="image folders (default: the HyperKvasir root)")
+    t.add_argument("--init", help="resume.pt of an earlier run to continue from, on new data")
     args = p.parse_args()
-    {"download": download, "pretrain": pretrain}[args.cmd](args)
+    {"download": download, "download-realcolon": download_realcolon, "pretrain": pretrain}[args.cmd](args)
 
 
 if __name__ == "__main__":

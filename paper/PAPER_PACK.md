@@ -287,7 +287,7 @@ Same sources, plus `experiments/results/50_two_tower_subgroups/eus_value.csv`. R
 
 ### 5.6 Grade, operating points and net benefit
 
-Source: `experiments/results/50_two_tower_subgroups/` (`merged_net.csv`, `operating_points.csv`, `decision_curve.csv`, `calibration.csv`, `subgroups.csv`). Thresholds are chosen on the other four folds, so unlike §4.5 these are not optimistic.
+Source: `experiments/results/50_two_tower_subgroups/` (`merged_net.csv`, `operating_points.csv`, `decision_curve.csv`, `calibration.csv`, `subgroups.csv`). Thresholds and recalibration are fitted on the other four folds' out-of-fold predictions. **Leakage audit (2026-12-04):** the image models behind those predictions were trained on patients that include the fold being scored, so the operating points, recalibrated net benefit and calibration fits below are still optimistic by an unknown amount. Treat them as exploratory; a clean estimate needs thresholds fitted on predictions made without the evaluation patients.
 
 - **Merging NET G1 and G2** raises the DINOv3 ensemble from 0.479 to 0.599 [0.539, 0.660], against 0.555 for the clinical model. Grade is a pathology measure and may not be visible at all; report both tasks.
 - **At about 95% sensitivity, all patients:** specificity 0.602 (DINOv3), 0.683 (clinical), 0.737 (DINOv3 + clinical).
@@ -406,6 +406,8 @@ Source: `experiments/results/52_final_model/` (`performance.csv`, `operating_poi
 - the mean of the two probabilities;
 - a logistic model on the image log-probabilities plus the clinical variables, **cross-fitted at the outer-fold level**: each test fold is predicted by a model fitted on the other folds' out-of-fold predictions. The image models behind those predictions saw the test fold's patients, but the combiner learns only a handful of weights.
 
+**Leakage audit (2026-12-04):** that cross-fold dependency is leakage, so the stacked rows (and the operating point and net benefit read from them) are optimistic by an unknown amount. The fixed mean has no fitted weights and no such dependency; it is the leak-free number to cite. Its AUROC matches the stacked one, and its balanced accuracy is about 0.03 lower (source `experiments/results/52_final_model/performance.csv`, 3-seed ensembles, model `average`).
+
 Clinical variables are used with and without size; the conclusions do not change.
 
 | Binary, 3-seed ensembles, clinical without size | All: bal / AUROC | Rectal: bal / AUROC |
@@ -413,17 +415,19 @@ Clinical variables are used with and without size; the conclusions do not change
 | Clinical model alone | 0.813 / 0.863 | 0.497 / 0.629 |
 | Re-baseline DINOv3 (lesion crop), image only | 0.797 / 0.883 | 0.699 / 0.792 |
 | Full-frame DINOv3 (no boxes), image only | 0.811 / 0.895 | 0.634 / 0.780 |
-| Full-frame DINOv3 + clinical, stacked | 0.849 / 0.919 | 0.650 / 0.780 |
-| **Warm-start DINOv3 + clinical, stacked** | **0.873 / 0.926** | **0.711 / 0.803** |
+| Full-frame DINOv3 + clinical, fixed mean (leak-free) | 0.827 / 0.920 | 0.584 / 0.786 |
+| Full-frame DINOv3 + clinical, stacked (leaky, see audit) | 0.849 / 0.919 | 0.650 / 0.780 |
+| **Warm-start DINOv3 + clinical, fixed mean (leak-free)** | **0.844 / 0.926** | **0.659 / 0.807** |
+| Warm-start DINOv3 + clinical, stacked (leaky, see audit) | 0.873 / 0.926 | 0.711 / 0.803 |
 
-- **Warm-start DINOv3 + clinical minus clinical:** AUROC +0.064 [+0.035, +0.094] overall and +0.174 [+0.097, +0.250] rectal (Holm p < 0.001). With size included: 0.874 / 0.926.
-- **Operating point** (threshold for 95% sensitivity chosen on the other folds), warm-start DINOv3 + clinical vs the clinical model:
+- **Warm-start DINOv3 + clinical (stacked) minus clinical:** AUROC +0.064 [+0.035, +0.094] overall and +0.174 [+0.097, +0.250] rectal (Holm p < 0.001). With size included: 0.874 / 0.926. The fixed mean's AUROC gain is the same size (0.926 vs 0.863 overall, 0.807 vs 0.629 rectal), so this conclusion does not depend on the stacking.
+- **Operating point** (threshold for 95% sensitivity chosen on the other folds; exploratory, see audit), warm-start DINOv3 + clinical stacked vs the clinical model:
   - overall specificity 0.806 vs 0.661 (36 vs 63 false alarms of 186 non-NETs)
   - rectal specificity 0.471 vs 0.088 (36 vs 62 of 68)
   - NETs missed about the same (25 vs 21 of 455)
-- **Net benefit** (recalibrated): above treating every lesion as a NET from a threshold of 0.5 upward on rectal lesions, and above the clinical model from 0.5 overall.
+- **Net benefit** (recalibrated; exploratory, see audit): above treating every lesion as a NET from a threshold of 0.5 upward on rectal lesions, and above the clinical model from 0.5 overall.
 - **Subtype** (DINOv3 ensembles, clinical without size):
-  - overall, the best is warm start + clinical stacked at 0.519 (clinical 0.410)
+  - overall, the best is warm start + clinical stacked at 0.519 (leaky; the fixed mean is 0.481, clinical 0.410)
   - on rectal lesions, the image model alone is best (lesion crop 0.424; clinical 0.197); adding clinical variables there lowers balanced accuracy
 - **Final-model choice shelved (2026-11-21)** until the ultrasound-tower and new dual-modal experiments are in. The candidates were:
   - binary: warm-start DINOv3 two-tower + clinical variables, stacked
@@ -554,6 +558,47 @@ Source: `experiments/results/43_two_tower_explain/summary.csv`, figure `plots/tw
   The queue script is `experiments/run_two_tower_ablation.sh`.
 - **Checkpoints:** laptop runs are on the local results volume. Cluster checkpoints for 9 runs are in a private Hugging Face repo (`RohanRamesh/cadsel-twotower-cluster-checkpoints`).
 
+### 7.1 Leakage and inflation audit (2026-12-04)
+
+An independent audit (Codex) was followed by a second pass that added the round-6 artifacts (Claude). The audit scripts and their private outputs are kept outside the repository, because they list patient image paths.
+
+**Verdict.** No leakage reaches the headline numbers: the fine-tuned GutCore WLE and GutCore + USFM two-tower nested-CV results, and the USFM EUS results. Their point estimates reproduce from the saved patient predictions. Several secondary analyses do leak (listed below) and must not be cited as clean. The headline numbers are retrospective nested-CV estimates for designs chosen on the same cohort. That choice inflates them by little on binary and by a few points on subtype (experiment 84). A confirmatory claim for the final recipe needs a new, untouched cohort.
+
+**Verified clean:**
+- **Patient-level splits.** Splits were reconstructed independently from the raw roster: 641 patients, 4,912 frames, 421 with EUS, 522 rectal. The reconstruction matches the test membership, labels and fold of every one of 1,351 CAD-SEL prediction archives. It also matches the fit/select/test sizes of all 1,980 recorded folds.
+- **Warm starts.** All 174 warm-start references load single-modality runs with the same seed and memberships.
+- **Splits are shared by both tasks.** The strata are subtype plus EUS availability, so binary and subtype use identical splits.
+- **Training uses fit patients only.** Class weights and balanced-softmax priors come from the fit patients. Checkpoints, learning-rate plateaus and early stopping use the select split.
+- **Normalisation.** The headline towers use fixed pretraining normalisation, not CAD-SEL statistics.
+- **No cross-patient duplicate frames.** Exact RGB and 64-px hashes found none. A perceptual-hash scan found 16 candidate pairs, and visual review cleared all 16.
+- **Lesion detectors (82).** Each detector is trained on its fold's fit patients only, with the epoch picked on select patients. Every frame's predicted box comes from the detector of the patient's own test fold. The classifier fold equals the detector fold for every patient in all 54 rescored archives.
+- **Rescoring is exact.** Rescoring reproduces every recorded fold score of the ViT runs. The 9 mismatches among 1,640 checked folds are all older CNN runs (largest difference 0.0056).
+- **External pretraining data (83).** HyperKvasir (Norway) and REAL-Colon are public colonoscopy datasets that do not include CAD-SEL (six Chinese centres). Pretraining uses no labels.
+
+**Confirmed leakage: exploratory only, or replace:**
+
+| Analysis | Mechanism | Use instead |
+|---|---|---|
+| 52 stacked image + clinical (AUROC 0.926, bal 0.873) | combiner fitted on other folds' OOF predictions from image models that trained on the scored fold | fixed mean: AUROC 0.926, bal 0.844 (§5.9) |
+| 50 / 52 operating points, recalibration, net benefit; 80 conformal coverage | thresholds and calibration fitted on OOF predictions with the same dependency | report as exploratory |
+| 78 predicted-crop classifiers | classifier fitted on boxes from localizers that trained on its test patients | 82 (detector per outer fold, classifier trained on annotated crops) |
+| 79 CORAL centre adaptation | fits the held-out batch it scores (transductive) | the unadapted external baseline |
+| 65 / 69 referral quotas | coverage set from the evaluation cohort's own confidence ranking | a batch-coverage estimand, not a per-patient rule |
+| CNN towers (169 runs, not the headline) | channel statistics from all CAD-SEL frames | fixed ImageNet statistics |
+| 25 legacy runs | the scored fold picked the checkpoint | nested runs only; 34 now requires `--inner-val-fraction` explicitly |
+
+**Inflation that is not leakage:**
+- **Design selection (experiment 84, `experiments/results/84_selection_bias/`).** The candidate set is every nested design scored on all 641 patients at 3 seeds: 42 binary and 45 subtype candidates. The bootstrap picks the winner on resampled patients and scores it on the patients left out. It gives:
+  - Binary AUROC: about 0.003 below the full-data winner (two-tower GutCore + USFM, 0.944); its lead is 0.010.
+  - Binary balanced accuracy: about 0.012 below (0.860).
+  - Subtype balanced accuracy: about 0.034 below (GutCore WLE, 0.564; the top two designs differ by 0.003).
+  - On rectal patients the selected design scores 0.865 / 0.708 / 0.416, against the full-data winner's 0.871 / 0.734 / 0.457.
+  - So binary rankings are stable, while the subtype "best design" is partly noise. Choices made before the nested protocol (lesion crop, freeze policy, learning rate) are not in the candidate set, so this is a lower bound.
+- **Annotated (oracle) boxes (82).** The trained detector localises well: per-patient top-box IoU is 0.772 on WLE and 0.681 on EUS. On WLE, predicted boxes change nothing: binary balanced accuracy 0.864 vs 0.854 annotated, subtype 0.562 vs 0.563. On EUS subtype the boxes matter, so those results are conditional on annotation:
+  - USFM EUS-only, rectal patients: 0.329 vs 0.453 (Holm p 0.040).
+  - The best subtype ensemble (late GutCore + USFM + echo): EUS patients 0.552 vs 0.601 (Holm 0.018); rectal 0.448 vs 0.536 (Holm 0.010).
+- **Location.** 454 of 455 NETs are rectal, so all-patient binary scores mostly reflect location. Rectal-patient results are always reported next to them.
+
 ---
 
 ## 8. External datasets (same protocol)
@@ -581,8 +626,8 @@ Caveats:
 
 ## 9. Limitations (state these in the paper)
 
-1. **Oracle lesion boxes (binary: resolved).** Lesion-crop inputs use ground-truth boxes at test time. Full-frame models trained under the same protocol match them on binary (§5.7), so the binary result does not depend on boxes. Subtype and rectal results are still better with crops.
-2. **No untouched hold-out set.** Freeze policy, LR, modality dropout and lesion crop were tuned on the same 641 patients, before the nested protocol. The nested CV removes checkpoint-selection leakage, not design-choice leakage. The backbones for seeds 123/7 were originally chosen on seed-42 outer-fold scores; all 7 are now complete at 3 seeds, which removes that particular bias.
+1. **Oracle lesion boxes (binary and WLE: resolved; EUS subtype: not).** Lesion-crop inputs use ground-truth boxes at test time. Full-frame models trained under the same protocol match them on binary (§5.7), and the fine-tuned GutCore WLE models score the same on boxes from a trained detector (82; §7.1). EUS subtype results lose part of their gain with predicted boxes, so they are conditional on annotated boxes.
+2. **No untouched hold-out set.** Freeze policy, LR, modality dropout and lesion crop were tuned on the same 641 patients, before the nested protocol. The nested CV removes checkpoint-selection leakage, not design-choice leakage. The backbones for seeds 123/7 were originally chosen on seed-42 outer-fold scores; all 7 are now complete at 3 seeds, which removes that particular bias. Experiment 84 sizes the remaining choice among the nested designs (§7.1).
 3. **Single-centre dominance.** 537 of 641 patients are from Center-1, so the results say little about other hospitals. An external-centre split is possible (`--external-test-centres`, Centres 2–6 = 104 patients) but not yet run.
 4. **Class imbalance.** Leiomyoma has 24 patients and NET G2 has 44, so minority-class CIs are wide. NET G2 recall is about 0.09.
 5. **EUS for 421 of 641 patients only.** Fusion can only be evaluated on that subset, and the gated design falls back to WLE.

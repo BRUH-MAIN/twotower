@@ -20,6 +20,8 @@ released checkpoints, which must be downloaded into ``CADSEL_US_WEIGHTS``.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -58,6 +60,17 @@ TOWERS = {
     "tinyusfm": (192, "imagenet"),
     # GI-endoscopy-pretrained (see _build_gutcore_tower), its own channel stats
     "gutcore_vitl14": (1024, "gutcore"),
+    # DINOv2 ViT-L/14, ImageNet normalisation (see _build_dinov2_tower): the released weights and
+    # after 83's continued DINO pretraining on open endoscopy data (round 7, Claude 2026-12-04)
+    "dinov2_vitl14": (1024, "imagenet"),
+    "hkv_dinov2_vitl14": (1024, "imagenet"),
+    "hkvrc_dinov2_vitl14": (1024, "imagenet"),
+}
+# DINOv2 tower -> environment variable naming 83's ``teacher_backbone.pt`` (None: timm's released weights)
+DINOV2_TOWERS = {
+    "dinov2_vitl14": None,
+    "hkv_dinov2_vitl14": "CADSEL_HKV_WEIGHTS",       # HyperKvasir
+    "hkvrc_dinov2_vitl14": "CADSEL_HKVRC_WEIGHTS",   # HyperKvasir + REAL-Colon, continued from hkv
 }
 GUTCORE_STATS = ((0.570873, 0.328645, 0.251895), (0.273905, 0.198141, 0.171382))
 HF_MODEL_NAMES = {
@@ -244,6 +257,41 @@ def _build_gutcore_tower(unfreeze_last_n: int) -> tuple[nn.Module, list[nn.Modul
     return model, [*model.blocks[-unfreeze_last_n:], model.norm]
 
 
+@functools.lru_cache(maxsize=None)
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _build_dinov2_tower(backbone: str, unfreeze_last_n: int) -> tuple[nn.Module, list[nn.Module]]:
+    """DINOv2 ViT-L/14 (timm ``vit_large_patch14_dinov2.lvd142m``, Apache-2.0) at 34's 224 px
+    (16x16 patches): returns the CLS token after the final norm, the feature experiment 59 screened.
+    ``dinov2_vitl14`` loads timm's released weights; the ``hkv``/``hkvrc`` towers load 83's teacher
+    backbone (fp16, 37x37 position grid; strict load) from the file their ``DINOV2_TOWERS`` variable
+    names. The position embedding is resampled to 16x16 the way timm resamples the released weights.
+    Stochastic depth off, like the other towers."""
+    import timm
+    from timm.layers import resample_abs_pos_embed
+
+    env = DINOV2_TOWERS[backbone]
+    model = timm.create_model("vit_large_patch14_dinov2.lvd142m", pretrained=env is None, num_classes=0,
+                              img_size=224, drop_path_rate=0.0)
+    if env is not None:
+        path = os.environ.get(env)
+        if not path or not Path(path).is_file():
+            raise SystemExit(f"{backbone} needs {env}: 83's teacher_backbone.pt")
+        state = {k: v.float() for k, v in torch.load(path, map_location="cpu", weights_only=True).items()}
+        state["pos_embed"] = resample_abs_pos_embed(state["pos_embed"], model.patch_embed.grid_size,
+                                                    num_prefix_tokens=1)
+        model.load_state_dict(state, strict=True)
+        print(f"{backbone}: {Path(path).name} sha256 {_sha256(str(Path(path).resolve()))[:16]}, strict load",
+              flush=True)
+    return model, [*model.blocks[-unfreeze_last_n:], model.norm]
+
+
 class _LoRAProjection(nn.Module):
     def __init__(self, base: nn.Linear, rank: int = 8, alpha: int = 16) -> None:
         super().__init__()
@@ -279,6 +327,8 @@ def build_tower(backbone: str = "efficientnet_b0", freeze: str = "partial",
         model, partial = _build_us_tower(backbone, unfreeze_last_n)
     elif backbone == "gutcore_vitl14":
         model, partial = _build_gutcore_tower(unfreeze_last_n)
+    elif backbone in DINOV2_TOWERS:
+        model, partial = _build_dinov2_tower(backbone, unfreeze_last_n)
     else:
         model, partial = _build_cnn_tower(backbone)
 

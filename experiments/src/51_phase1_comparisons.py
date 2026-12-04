@@ -125,6 +125,9 @@ CONDITIONS["wle_model_bsm"] = r"__loss-balanced_softmax__.*__lesioncrop__nested0
 # hierarchical balanced softmax: NET vs other, then grade / subtype (34 --loss hier_balanced_softmax;
 # round-6 lead 2, Claude 2026-12-03)
 CONDITIONS["wle_model_hierbsm"] = r"__loss-hier_balanced_softmax__.*__lesioncrop__nested0\.2__hierbsm__mod-WLE$"
+# Round 7's towers (dinov2_vitl14, hkv_dinov2_vitl14, hkvrc_dinov2_vitl14; Claude 2026-12-04) are new backbones
+# under the existing conditions: WLE only is wle_model, the warm-started two-tower with USFM is mixed_usfm_vitb16.
+# load_conditions((..., "hkv_dinov2_vitl14")) picks them up; 66 hkv_wle / hkv_mixed compares them.
 # frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
 for _bb in ("usfm_vitb16",):
     CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
