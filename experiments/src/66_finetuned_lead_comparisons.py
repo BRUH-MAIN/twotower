@@ -1,4 +1,9 @@
-"""Compare fine-tuned cross-attention or GutCore LoRA with matched controls."""
+"""Compare fine-tuned cross-attention or GutCore LoRA with matched controls.
+
+Round 6 (Claude, 2026-12-03): ``bsm`` and ``hierbsm`` compare fine-tuned GutCore WLE subtype models
+trained with balanced softmax / hierarchical balanced softmax against weighted CE (and hierbsm against
+bsm); ``mixed_bsm`` does the same for the warm-started GutCore + USFM two-tower. Subtype only, with
+NET G2 recall."""
 from __future__ import annotations
 
 import argparse
@@ -21,10 +26,13 @@ def source(run, paired, probs=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=("xattn", "lora", "lpft", "lora_eus"))
+    parser.add_argument("variant", choices=("xattn", "lora", "lpft", "lora_eus", "bsm", "hierbsm", "mixed_bsm"))
     args = parser.parse_args()
     groups = e51.load_conditions(("dinov3_vits16", "usfm_vitb16", "gutcore_vitl14"))
     for task in screen.e49.TASKS:
+        if args.variant in ("bsm", "hierbsm", "mixed_bsm") and task != "subtype":
+            continue
+
         def runs(condition, backbone):
             return groups[condition, backbone, task]
 
@@ -58,6 +66,27 @@ def main():
             sources = {"partial": lambda s: eus_source(eus, s), "lora_eus": lambda s: eus_source(lora, s)}
             screen.compare(OUT / args.variant / task, task, sources, [("lora_eus", "partial")],
                            populations=("eus", "rectum"))
+            continue
+        elif args.variant in ("bsm", "hierbsm", "mixed_bsm"):
+            if args.variant == "mixed_bsm":
+                arms = {"weighted_ce": runs("mixed_usfm_vitb16", "gutcore_vitl14"),
+                        "bsm": runs("mixed_usfm_vitb16_bsm", "gutcore_vitl14")}
+                contrasts = [("bsm", "weighted_ce")]
+            else:
+                arms = {"weighted_ce": runs("wle_model", "gutcore_vitl14"),
+                        "bsm": runs("wle_model_bsm", "gutcore_vitl14")}
+                contrasts = [("bsm", "weighted_ce")]
+                if args.variant == "hierbsm":
+                    arms["hierbsm"] = runs("wle_model_hierbsm", "gutcore_vitl14")
+                    contrasts = [("hierbsm", "weighted_ce"), ("hierbsm", "bsm")]
+
+            def arm_source(arm, seed):
+                if not np.array_equal(gated[seed]["patient_key"], arm[seed]["patient_key"]):
+                    raise ValueError(f"Paired-population index changes for {task}, {seed}")
+                return source(arm[seed], gated[seed]["paired"])
+
+            sources = {name: (lambda a: lambda s: arm_source(a, s))(arm) for name, arm in arms.items()}
+            screen.compare(OUT / args.variant / task, task, sources, contrasts, recall_classes=("NET_G2",))
             continue
         else:
             partial = runs("wle_model", "gutcore_vitl14")

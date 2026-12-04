@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib
-from fcntl import LOCK_EX, flock
+from cadsel.portable_lock import LOCK_EX, flock
 from pathlib import Path
 
 import numpy as np

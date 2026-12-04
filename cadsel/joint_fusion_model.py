@@ -26,6 +26,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision.models as tvm
 
 from .classification_data import make_classification_normalizer
@@ -341,8 +342,13 @@ class JointTwoTowerModel(nn.Module):
                  dropout: float = 0.3, unfreeze_last_n: int = 4, modalities=None,
                  aux_heads: bool = False, aux_detach: bool = False,
                  tower_backbones: dict | None = None, align_dim: int = 0,
-                 film: bool = False) -> None:
+                 film: bool = False, hierarchical: bool = False) -> None:
         super().__init__()
+        # hierarchical (CAD-SEL subtype only): the head emits 7 logits, NET-vs-other (2), NET grade
+        # (2: G1, G2) and other subtype (3); see ``hierarchical_log_probs``
+        if hierarchical and n_classes != 5:
+            raise ValueError("hierarchical needs the 5 CAD-SEL subtypes (NET_G1, NET_G2, 3 others)")
+        self.hierarchical = hierarchical
         self.backbone_name = backbone
         self.freeze = freeze
         # one tower per modality; a single modality gives the single-backbone model
@@ -356,7 +362,7 @@ class JointTwoTowerModel(nn.Module):
             m: build_tower(b, freeze, unfreeze_last_n) for m, b in self.tower_backbones.items()
         })
         self.head = FusionHead(
-            self.feat_dims, n_classes,
+            self.feat_dims, 7 if hierarchical else n_classes,
             modality_dropout=modality_dropout, fusion=fusion, dropout=dropout,
             modalities=self.modalities, aux_heads=aux_heads, aux_detach=aux_detach, align_dim=align_dim,
             film=film,
@@ -410,4 +416,32 @@ class JointTwoTowerModel(nn.Module):
                 feats[real] = out.to(feats.dtype)
             batch[modality] = feats.reshape(B, T, -1) * mask.unsqueeze(-1)
             batch[f"{modality}_mask"] = mask
-        return self.head(batch, return_aux=return_aux, return_embed=return_embed)
+        out = self.head(batch, return_aux=return_aux, return_embed=return_embed)
+        if self.hierarchical and not self.training:
+            # eval: 5 subtype log-probabilities, so softmax / argmax downstream need no change
+            return hierarchical_log_probs(out)
+        return out
+
+
+def hierarchical_log_probs(logits: torch.Tensor) -> torch.Tensor:
+    """7 hierarchical logits -> 5 subtype log-probabilities:
+    log p(NET) + log p(grade | NET) for G1/G2, log p(other) + log p(subtype | other) for the rest
+    (the same factorisation as experiment 64's frozen-feature screen)."""
+    binary, net, other = (part.float().log_softmax(dim=1) for part in logits.split((2, 2, 3), dim=1))
+    return torch.cat((binary[:, :1] + net, binary[:, 1:] + other), dim=1)
+
+
+def hierarchical_balanced_softmax_loss(logits: torch.Tensor, y: torch.Tensor,
+                                       counts: torch.Tensor) -> torch.Tensor:
+    """Balanced-softmax CE at each level of the hierarchy (experiment 64's loss): NET vs other on
+    every patient, grade on NET patients, subtype on the others. ``counts``: fit-set class counts (5)."""
+    binary, net, other = logits.float().split((2, 2, 3), dim=1)
+    is_net = y < 2
+    log_c = counts.clamp_min(1).log()
+    binary_log_c = torch.stack((counts[:2].sum(), counts[2:].sum())).clamp_min(1).log()
+    loss = F.cross_entropy(binary + binary_log_c, (~is_net).long())
+    if is_net.any():
+        loss = loss + F.cross_entropy(net[is_net] + log_c[:2], y[is_net])
+    if (~is_net).any():
+        loss = loss + F.cross_entropy(other[~is_net] + log_c[2:], y[~is_net] - 2)
+    return loss

@@ -83,7 +83,8 @@ from cadsel.data import patient_level_folds
 from cadsel.external_datasets import SPECS, get_spec, modality_views as ablation_views
 from cadsel.joint_fusion_data import JointPatientDataset, joint_collate
 from cadsel.fusion_ops import FUSIONS
-from cadsel.joint_fusion_model import TOWERS, JointTwoTowerModel, model_normalizers
+from cadsel.joint_fusion_model import (TOWERS, JointTwoTowerModel, hierarchical_balanced_softmax_loss,
+                                       model_normalizers)
 from cadsel.offline_augmentation import INNER_FRACTION, N_FOLDS, SEEDS, OfflineAugmentation, fit_select_split
 from cadsel.train_fusion import score
 from finetune_classifier import compute_classification_class_weights
@@ -261,7 +262,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
         unfreeze_last_n=args.unfreeze_last_n, modalities=mods,
         aux_heads=args.aux_weight > 0 or args.ogm_alpha > 0, aux_detach=args.ogm_alpha > 0,
         tower_backbones=args.tower_backbones, align_dim=ALIGN_DIM if args.align_weight > 0 else 0,
-        film=args.film,
+        film=args.film, hierarchical=args.loss == "hier_balanced_softmax",
     ).to(device)
     queue = AlignQueue(mods) if args.align_weight > 0 else None
     if args.frozen_towers:
@@ -285,6 +286,9 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
         counts = np.bincount(ytr, minlength=n_classes).astype(np.float64)
         log_prior = torch.tensor(np.log(np.maximum(counts, 1) / counts.sum()), dtype=torch.float32,
                                  device=device)
+    fit_counts = None
+    if args.loss == "hier_balanced_softmax":
+        fit_counts = torch.tensor(np.bincount(ytr, minlength=n_classes), dtype=torch.float32, device=device)
 
     if args.backbone_lr is not None and args.backbone_lr != args.lr:
         backbone_params = [p for p in model.backbones.parameters() if p.requires_grad]
@@ -358,8 +362,11 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     loss = main_loss + (args.aux_weight if args.aux_weight > 0 else 1.0) * aux_loss
                 else:
                     logits = model(images_norm, masks_dev)
-                    loss = main_loss = F.cross_entropy(logits if log_prior is None else logits + log_prior,
-                                                       labels, weight=weight_tensor)
+                    if fit_counts is not None:
+                        loss = main_loss = hierarchical_balanced_softmax_loss(logits, labels, fit_counts)
+                    else:
+                        loss = main_loss = F.cross_entropy(logits if log_prior is None else logits + log_prior,
+                                                           labels, weight=weight_tensor)
             scaler.scale(loss / args.grad_accum).backward()
             if (step + 1) % args.grad_accum == 0 or step + 1 == len(train_loader):
                 if args.ogm_alpha > 0 and epoch <= OGM_LAST_EPOCH:
@@ -414,6 +421,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     "dataset": spec.name, "modalities": mods,
                     "tower_backbones": args.tower_backbones, "frozen_towers": args.frozen_towers,
                     "align_dim": ALIGN_DIM if args.align_weight > 0 else 0, "film": args.film,
+                    "hierarchical": args.loss == "hier_balanced_softmax",
                 }, ckpt_dir / f"fold{fold_idx}_best.pt")
         history.append({"epoch": epoch + 1, "train_loss": train_loss, "val_loss": val_loss,
                          "lr": lr, "backbone_lr": backbone_lr, "acc": acc, "bal": bal})
@@ -517,9 +525,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="two-tower only: bidirectional FiLM, each stream's per-frame features scaled and "
                         "shifted from the other stream's descriptor before pooling (cadsel.fusion_ops.BiFiLM)")
     p.add_argument("--modality-dropout", type=float, default=0.3)
-    p.add_argument("--loss", choices=["ce", "weighted_ce", "balanced_softmax"], default="weighted_ce",
+    p.add_argument("--loss", choices=["ce", "weighted_ce", "balanced_softmax", "hier_balanced_softmax"],
+                   default="weighted_ce",
                    help="balanced_softmax: unweighted CE on logits + log(train prior), raw logits at test "
-                        "(run tag __bsm)")
+                        "(run tag __bsm). hier_balanced_softmax (CAD-SEL subtype): 7-logit head, balanced "
+                        "softmax on NET vs other, NET grade and other subtype; at eval the 5 combined "
+                        "log-probabilities (run tag __hierbsm; experiment 64's loss, fine-tuned)")
     p.add_argument("--max-frames", type=int, default=4)
     p.add_argument("--lesion-crop", action="store_true",
                     help="crop each frame to its lesion box + 10%% context padding before "
@@ -657,8 +668,13 @@ def main() -> None:
         raise SystemExit("--warm-start needs the single-modality runs' own k-fold splits and inputs")
     if args.align_weight > 0 and (len(args.mods) != 2 or args.aux_weight > 0 or args.ogm_alpha > 0):
         raise SystemExit("--align-weight needs two modalities and no --aux-weight / --ogm-alpha")
-    if args.loss == "balanced_softmax" and (args.align_weight > 0 or args.aux_weight > 0 or args.ogm_alpha > 0):
-        raise SystemExit("--loss balanced_softmax is implemented for the plain loss only")
+    if args.loss in ("balanced_softmax", "hier_balanced_softmax") and (
+            args.align_weight > 0 or args.aux_weight > 0 or args.ogm_alpha > 0):
+        raise SystemExit(f"--loss {args.loss} is implemented for the plain loss only")
+    if args.loss == "hier_balanced_softmax" and (args.dataset != "cadsel" or args.task != "subtype"
+                                                 or args.warm_start):
+        raise SystemExit("--loss hier_balanced_softmax needs CAD-SEL --task subtype and no --warm-start "
+                         "(its 7-logit head differs from the single-modality runs')")
     if args.film and len(args.mods) != 2:
         raise SystemExit("--film conditions one stream on the other; it needs two modalities")
     if args.frozen_towers and not args.warm_start:
@@ -715,6 +731,7 @@ def main() -> None:
         f"{'' if args.inner_val_fraction == 0 else f'__nested{args.inner_val_fraction:g}'}"
         f"{'__lora-r8-a16' if args.freeze == 'lora' else ''}"
         f"{'__bsm' if args.loss == 'balanced_softmax' else ''}"
+        f"{'__hierbsm' if args.loss == 'hier_balanced_softmax' else ''}"
         f"{'' if args.lp_epochs == 0 else f'__lpft{args.lp_epochs}'}"
         f"{'__paired' if args.paired_only else ''}"
         f"{'' if not args.external_test_centres else '__ext-' + _centre_tag(args.external_test_centres)}"

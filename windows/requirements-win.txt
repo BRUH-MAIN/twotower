@@ -1,0 +1,19 @@
+# Packages for the Windows virtualenv (.venv-win), pinned to the versions in the Linux .venv-linux
+# on 2026-12-03. Install torch and torchvision first (see setup.ps1), then:
+#   .venv-win\Scripts\python -m pip install -r windows\requirements-win.txt
+numpy==2.5.2
+scipy==1.18.1
+scikit-learn==1.9.0
+pillow==12.3.0
+matplotlib==3.11.1
+tqdm==4.70.0
+openpyxl==3.1.5
+PyYAML==6.0.3
+transformers==5.15.1
+timm==1.0.31
+huggingface_hub==1.28.0
+safetensors==0.8.0
+opencv-python==5.0.0.93
+# only for logs/cadsel-jupyter/client.py (the cluster Jupyter client)
+requests==2.34.2
+websocket-client==1.9.2

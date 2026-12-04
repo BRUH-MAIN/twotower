@@ -122,6 +122,9 @@ for _bb in ("usfmae_vitb16", "usfm_vitb16", "tinyusfm"):
     # balanced softmax (34 --loss balanced_softmax), warm-started from the weighted-CE single models
     CONDITIONS[f"mixed_{_bb}_bsm"] = rf"__loss-balanced_softmax__.*__lesioncrop__nested0\.2__bsm__eus-{_bb}__warmstart__keep1$"
 CONDITIONS["wle_model_bsm"] = r"__loss-balanced_softmax__.*__lesioncrop__nested0\.2__bsm__mod-WLE$"
+# hierarchical balanced softmax: NET vs other, then grade / subtype (34 --loss hier_balanced_softmax;
+# round-6 lead 2, Claude 2026-12-03)
+CONDITIONS["wle_model_hierbsm"] = r"__loss-hier_balanced_softmax__.*__lesioncrop__nested0\.2__hierbsm__mod-WLE$"
 # frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
 for _bb in ("usfm_vitb16",):
     CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
