@@ -1,4 +1,14 @@
-"""Compare fine-tuned cross-attention or GutCore LoRA with matched controls."""
+"""Compare fine-tuned cross-attention or GutCore LoRA with matched controls.
+
+Round 6 (Claude, 2026-12-03): ``bsm`` and ``hierbsm`` compare fine-tuned GutCore WLE subtype models
+trained with balanced softmax / hierarchical balanced softmax against weighted CE (and hierbsm against
+bsm); ``mixed_bsm`` does the same for the warm-started GutCore + USFM two-tower. Subtype only, with
+NET G2 recall.
+
+Round 7 (Claude, 2026-12-04): ``hkv_wle`` compares fine-tuned WLE-only towers, ``hkv_mixed`` the
+warm-started two-towers with the USFM EUS tower, both tasks: DINOv2-L after 83's continued pretraining
+on HyperKvasir (hkv) against GutCore, and, once their runs exist, against the released DINOv2-L (dinov2)
+and HyperKvasir + REAL-Colon (hkvrc) against hkv."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +20,9 @@ screen = importlib.import_module("experiments.src.63_clinical_fusion_screen")
 e62 = importlib.import_module("experiments.src.62_gutcore_finetuned_compare")
 e51 = e62.e51
 OUT = screen.PROJECT_ROOT / "experiments/results/66_finetuned_leads"
+# round-7 arm -> WLE tower backbone (cadsel.joint_fusion_model.TOWERS)
+ENDO_ARMS = {"gutcore": "gutcore_vitl14", "hkv": "hkv_dinov2_vitl14", "dinov2": "dinov2_vitl14",
+             "hkvrc": "hkvrc_dinov2_vitl14"}
 
 
 def source(run, paired, probs=None):
@@ -21,16 +34,42 @@ def source(run, paired, probs=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=("xattn", "lora", "lpft", "lora_eus"))
+    parser.add_argument("variant", choices=("xattn", "lora", "lpft", "lora_eus", "bsm", "hierbsm", "mixed_bsm",
+                                            "hkv_wle", "hkv_mixed"))
     args = parser.parse_args()
-    groups = e51.load_conditions(("dinov3_vits16", "usfm_vitb16", "gutcore_vitl14"))
+    groups = e51.load_conditions(("dinov3_vits16", "usfm_vitb16", "gutcore_vitl14", *ENDO_ARMS.values()))
     for task in screen.e49.TASKS:
+        if args.variant in ("bsm", "hierbsm", "mixed_bsm") and task != "subtype":
+            continue
+
         def runs(condition, backbone):
             return groups[condition, backbone, task]
 
         wle = runs("wle_model", "dinov3_vits16")
         eus = runs("eus_model", "usfm_vitb16")
         gated = runs("mixed_usfm_vitb16", "dinov3_vits16")
+        if args.variant in ("hkv_wle", "hkv_mixed"):
+            condition = "wle_model" if args.variant == "hkv_wle" else "mixed_usfm_vitb16"
+            arms = {name: groups[condition, backbone, task] for name, backbone in ENDO_ARMS.items()
+                    if len(groups.get((condition, backbone, task), {})) == 3}
+            if "hkv" not in arms:
+                print(f"{args.variant} {task}: no 3-seed hkv runs yet")
+                continue
+            contrasts = [(a, b) for a, b in (("hkv", "gutcore"), ("hkv", "dinov2"), ("hkvrc", "hkv"),
+                                             ("hkvrc", "gutcore")) if a in arms and b in arms]
+
+            def arm_source(arm, seed):
+                if not np.array_equal(gated[seed]["patient_key"], arm[seed]["patient_key"]):
+                    raise ValueError(f"Paired-population index changes for {task}, {seed}")
+                paired = gated[seed]["paired"]
+                if args.variant == "hkv_mixed" and not np.array_equal(arm[seed]["paired"], paired):
+                    raise ValueError(f"EUS availability differs from the DINOv3 two-tower for {task}, {seed}")
+                return source(arm[seed], paired)
+
+            sources = {name: (lambda a: lambda s: arm_source(a, s))(arm) for name, arm in arms.items()}
+            screen.compare(OUT / args.variant / task, task, sources, contrasts,
+                           recall_classes=("NET_G2",) if task == "subtype" else ())
+            continue
         if args.variant == "xattn":
             xattn = runs("mixed_usfm_vitb16_xattn", "dinov3_vits16")
 
@@ -58,6 +97,27 @@ def main():
             sources = {"partial": lambda s: eus_source(eus, s), "lora_eus": lambda s: eus_source(lora, s)}
             screen.compare(OUT / args.variant / task, task, sources, [("lora_eus", "partial")],
                            populations=("eus", "rectum"))
+            continue
+        elif args.variant in ("bsm", "hierbsm", "mixed_bsm"):
+            if args.variant == "mixed_bsm":
+                arms = {"weighted_ce": runs("mixed_usfm_vitb16", "gutcore_vitl14"),
+                        "bsm": runs("mixed_usfm_vitb16_bsm", "gutcore_vitl14")}
+                contrasts = [("bsm", "weighted_ce")]
+            else:
+                arms = {"weighted_ce": runs("wle_model", "gutcore_vitl14"),
+                        "bsm": runs("wle_model_bsm", "gutcore_vitl14")}
+                contrasts = [("bsm", "weighted_ce")]
+                if args.variant == "hierbsm":
+                    arms["hierbsm"] = runs("wle_model_hierbsm", "gutcore_vitl14")
+                    contrasts = [("hierbsm", "weighted_ce"), ("hierbsm", "bsm")]
+
+            def arm_source(arm, seed):
+                if not np.array_equal(gated[seed]["patient_key"], arm[seed]["patient_key"]):
+                    raise ValueError(f"Paired-population index changes for {task}, {seed}")
+                return source(arm[seed], gated[seed]["paired"])
+
+            sources = {name: (lambda a: lambda s: arm_source(a, s))(arm) for name, arm in arms.items()}
+            screen.compare(OUT / args.variant / task, task, sources, contrasts, recall_classes=("NET_G2",))
             continue
         else:
             partial = runs("wle_model", "gutcore_vitl14")

@@ -20,12 +20,15 @@ released checkpoints, which must be downloaded into ``CADSEL_US_WEIGHTS``.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
 import os
 from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision.models as tvm
 
 from .classification_data import make_classification_normalizer
@@ -57,6 +60,17 @@ TOWERS = {
     "tinyusfm": (192, "imagenet"),
     # GI-endoscopy-pretrained (see _build_gutcore_tower), its own channel stats
     "gutcore_vitl14": (1024, "gutcore"),
+    # DINOv2 ViT-L/14, ImageNet normalisation (see _build_dinov2_tower): the released weights and
+    # after 83's continued DINO pretraining on open endoscopy data (round 7, Claude 2026-12-04)
+    "dinov2_vitl14": (1024, "imagenet"),
+    "hkv_dinov2_vitl14": (1024, "imagenet"),
+    "hkvrc_dinov2_vitl14": (1024, "imagenet"),
+}
+# DINOv2 tower -> environment variable naming 83's ``teacher_backbone.pt`` (None: timm's released weights)
+DINOV2_TOWERS = {
+    "dinov2_vitl14": None,
+    "hkv_dinov2_vitl14": "CADSEL_HKV_WEIGHTS",       # HyperKvasir
+    "hkvrc_dinov2_vitl14": "CADSEL_HKVRC_WEIGHTS",   # HyperKvasir + REAL-Colon, continued from hkv
 }
 GUTCORE_STATS = ((0.570873, 0.328645, 0.251895), (0.273905, 0.198141, 0.171382))
 HF_MODEL_NAMES = {
@@ -243,6 +257,41 @@ def _build_gutcore_tower(unfreeze_last_n: int) -> tuple[nn.Module, list[nn.Modul
     return model, [*model.blocks[-unfreeze_last_n:], model.norm]
 
 
+@functools.lru_cache(maxsize=None)
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _build_dinov2_tower(backbone: str, unfreeze_last_n: int) -> tuple[nn.Module, list[nn.Module]]:
+    """DINOv2 ViT-L/14 (timm ``vit_large_patch14_dinov2.lvd142m``, Apache-2.0) at 34's 224 px
+    (16x16 patches): returns the CLS token after the final norm, the feature experiment 59 screened.
+    ``dinov2_vitl14`` loads timm's released weights; the ``hkv``/``hkvrc`` towers load 83's teacher
+    backbone (fp16, 37x37 position grid; strict load) from the file their ``DINOV2_TOWERS`` variable
+    names. The position embedding is resampled to 16x16 the way timm resamples the released weights.
+    Stochastic depth off, like the other towers."""
+    import timm
+    from timm.layers import resample_abs_pos_embed
+
+    env = DINOV2_TOWERS[backbone]
+    model = timm.create_model("vit_large_patch14_dinov2.lvd142m", pretrained=env is None, num_classes=0,
+                              img_size=224, drop_path_rate=0.0)
+    if env is not None:
+        path = os.environ.get(env)
+        if not path or not Path(path).is_file():
+            raise SystemExit(f"{backbone} needs {env}: 83's teacher_backbone.pt")
+        state = {k: v.float() for k, v in torch.load(path, map_location="cpu", weights_only=True).items()}
+        state["pos_embed"] = resample_abs_pos_embed(state["pos_embed"], model.patch_embed.grid_size,
+                                                    num_prefix_tokens=1)
+        model.load_state_dict(state, strict=True)
+        print(f"{backbone}: {Path(path).name} sha256 {_sha256(str(Path(path).resolve()))[:16]}, strict load",
+              flush=True)
+    return model, [*model.blocks[-unfreeze_last_n:], model.norm]
+
+
 class _LoRAProjection(nn.Module):
     def __init__(self, base: nn.Linear, rank: int = 8, alpha: int = 16) -> None:
         super().__init__()
@@ -278,6 +327,8 @@ def build_tower(backbone: str = "efficientnet_b0", freeze: str = "partial",
         model, partial = _build_us_tower(backbone, unfreeze_last_n)
     elif backbone == "gutcore_vitl14":
         model, partial = _build_gutcore_tower(unfreeze_last_n)
+    elif backbone in DINOV2_TOWERS:
+        model, partial = _build_dinov2_tower(backbone, unfreeze_last_n)
     else:
         model, partial = _build_cnn_tower(backbone)
 
@@ -341,8 +392,13 @@ class JointTwoTowerModel(nn.Module):
                  dropout: float = 0.3, unfreeze_last_n: int = 4, modalities=None,
                  aux_heads: bool = False, aux_detach: bool = False,
                  tower_backbones: dict | None = None, align_dim: int = 0,
-                 film: bool = False) -> None:
+                 film: bool = False, hierarchical: bool = False) -> None:
         super().__init__()
+        # hierarchical (CAD-SEL subtype only): the head emits 7 logits, NET-vs-other (2), NET grade
+        # (2: G1, G2) and other subtype (3); see ``hierarchical_log_probs``
+        if hierarchical and n_classes != 5:
+            raise ValueError("hierarchical needs the 5 CAD-SEL subtypes (NET_G1, NET_G2, 3 others)")
+        self.hierarchical = hierarchical
         self.backbone_name = backbone
         self.freeze = freeze
         # one tower per modality; a single modality gives the single-backbone model
@@ -356,7 +412,7 @@ class JointTwoTowerModel(nn.Module):
             m: build_tower(b, freeze, unfreeze_last_n) for m, b in self.tower_backbones.items()
         })
         self.head = FusionHead(
-            self.feat_dims, n_classes,
+            self.feat_dims, 7 if hierarchical else n_classes,
             modality_dropout=modality_dropout, fusion=fusion, dropout=dropout,
             modalities=self.modalities, aux_heads=aux_heads, aux_detach=aux_detach, align_dim=align_dim,
             film=film,
@@ -410,4 +466,32 @@ class JointTwoTowerModel(nn.Module):
                 feats[real] = out.to(feats.dtype)
             batch[modality] = feats.reshape(B, T, -1) * mask.unsqueeze(-1)
             batch[f"{modality}_mask"] = mask
-        return self.head(batch, return_aux=return_aux, return_embed=return_embed)
+        out = self.head(batch, return_aux=return_aux, return_embed=return_embed)
+        if self.hierarchical and not self.training:
+            # eval: 5 subtype log-probabilities, so softmax / argmax downstream need no change
+            return hierarchical_log_probs(out)
+        return out
+
+
+def hierarchical_log_probs(logits: torch.Tensor) -> torch.Tensor:
+    """7 hierarchical logits -> 5 subtype log-probabilities:
+    log p(NET) + log p(grade | NET) for G1/G2, log p(other) + log p(subtype | other) for the rest
+    (the same factorisation as experiment 64's frozen-feature screen)."""
+    binary, net, other = (part.float().log_softmax(dim=1) for part in logits.split((2, 2, 3), dim=1))
+    return torch.cat((binary[:, :1] + net, binary[:, 1:] + other), dim=1)
+
+
+def hierarchical_balanced_softmax_loss(logits: torch.Tensor, y: torch.Tensor,
+                                       counts: torch.Tensor) -> torch.Tensor:
+    """Balanced-softmax CE at each level of the hierarchy (experiment 64's loss): NET vs other on
+    every patient, grade on NET patients, subtype on the others. ``counts``: fit-set class counts (5)."""
+    binary, net, other = logits.float().split((2, 2, 3), dim=1)
+    is_net = y < 2
+    log_c = counts.clamp_min(1).log()
+    binary_log_c = torch.stack((counts[:2].sum(), counts[2:].sum())).clamp_min(1).log()
+    loss = F.cross_entropy(binary + binary_log_c, (~is_net).long())
+    if is_net.any():
+        loss = loss + F.cross_entropy(net[is_net] + log_c[:2], y[is_net])
+    if (~is_net).any():
+        loss = loss + F.cross_entropy(other[~is_net] + log_c[2:], y[~is_net] - 2)
+    return loss

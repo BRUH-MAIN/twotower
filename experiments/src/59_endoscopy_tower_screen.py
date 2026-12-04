@@ -104,12 +104,32 @@ def build_dinov2_l(_path) -> torch.nn.Module:
     return timm.create_model("vit_large_patch14_dinov2.lvd142m", pretrained=True, num_classes=0, img_size=336)
 
 
+def build_hkv_dinov2_l(path: Path) -> torch.nn.Module:
+    """DINOv2-L after 83's continued DINO pretraining on HyperKvasir (teacher backbone, fp16, 37x37
+    position grid), resampled to 336 px the way timm resamples the released DINOv2-L for ``dinov2_l``."""
+    import timm
+    from timm.layers import resample_abs_pos_embed
+    model = timm.create_model("vit_large_patch14_dinov2.lvd142m", pretrained=False, num_classes=0, img_size=336)
+    state = {k: v.float() for k, v in torch.load(path, map_location="cpu", weights_only=True).items()}
+    grid = model.patch_embed.grid_size
+    state["pos_embed"] = resample_abs_pos_embed(state["pos_embed"], grid, num_prefix_tokens=1)
+    model.load_state_dict(state, strict=True)
+    print("HyperKvasir DINOv2-L load: strict", flush=True)
+    return model
+
+
 TOWERS = {
     "gutcore": {"name": "gutcore_vitl14", "img": 336, "env": "CADSEL_GUTCORE_WEIGHTS", "build": build_gutcore,
                 "norm": ((0.570873, 0.328645, 0.251895), (0.273905, 0.198141, 0.171382))},
     "gastronet": {"name": "gastronet_dinov2_vitb14", "img": 336, "env": "CADSEL_GASTRONET_WEIGHTS",
                   "build": build_gastronet, "norm": IMAGENET},
     "dinov2_l": {"name": "dinov2_vitl14", "img": 336, "env": None, "build": build_dinov2_l, "norm": IMAGENET},
+    # round-6 lead 4 (Claude, 2026-12-03): DINOv2-L + continued DINO pretraining on HyperKvasir (83)
+    "hkv_dinov2_l": {"name": "hkv_dinov2_vitl14", "img": 336, "env": "CADSEL_HKV_WEIGHTS",
+                     "build": build_hkv_dinov2_l, "norm": IMAGENET},
+    # round 7 (Claude, 2026-12-04): hkv continued on HyperKvasir + REAL-Colon frames (83 --init)
+    "hkvrc_dinov2_l": {"name": "hkvrc_dinov2_vitl14", "img": 336, "env": "CADSEL_HKVRC_WEIGHTS",
+                       "build": build_hkv_dinov2_l, "norm": IMAGENET},
 }
 # GutCore at 34's 224 px (RoPE, so any multiple of the patch size works): can the
 # two-tower model, whose USFM EUS tower is fixed at 224, fine-tune it at 224?
@@ -132,8 +152,13 @@ def extract(tower: str, device: torch.device, batch: int) -> None:
         raise SystemExit(f"set {t['env']} to the {tower} weights file")
     base = np.load(e54.cache_path(N_AUG))
     samples = get_spec("cadsel").manifest()
-    frames = sorted((s for s in samples if s.modality == "WLE"), key=lambda s: s.image)
-    assert [Path(s.image).name for s in frames] == list(base["WLE_image"]), "frame order differs from 54's cache"
+    # frames in the cache's order, matched by (patient, file name). Sorting by path does not reproduce it on every
+    # machine: the dataset's folders are Center-*/WLE-Set/... on the laptop and Full/NET-WL/... on the cluster.
+    by_key = {(s.patient_key, str(s.image).replace(chr(92), "/").rsplit("/", 1)[-1]): s
+              for s in samples if s.modality == "WLE"}
+    keys = list(zip(base["WLE_patient"].tolist(), base["WLE_image"].tolist()))
+    assert len(set(keys)) == len(keys) == len(by_key) and set(keys) == set(by_key), "frames differ from 54's cache"
+    frames = [by_key[k] for k in keys]
     model = t["build"](Path(weights)).to(device).eval()
     mean, std = (torch.tensor(v, device=device).view(1, 3, 1, 1) for v in t["norm"])
     loader = DataLoader(e54.FrameViews(frames, N_AUG, img_size=t["img"]), batch_size=batch, num_workers=4)

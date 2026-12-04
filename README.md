@@ -14,7 +14,52 @@ patient has no EUS.
 
 This branch (`main`) holds the best models, the code to reproduce them, and their results.
 The [`paper`](../../tree/paper) branch is the complete research record: every experiment
-(01–81), including the negative results and the archived detector and classifier campaigns.
+(01–85), the negative results, the leakage audit, and the archived detector and classifier
+campaigns.
+
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_two_tower_dark.png">
+  <img alt="Gated two-tower model: per-modality encoders, attention pooling, gated fusion; nested CV split and warm start" src="docs/figures/arch_two_tower.png">
+</picture>
+
+- **Towers.** Each modality has its own pretrained encoder: GutCore ViT-L/14 for WLE and USFM
+  ViT-B/16 for EUS. Only the last 4 blocks and the final norm train.
+- **Pooling and fusion.** Up to 4 lesion crops per modality pass through the tower. Attention
+  pooling weights them into one vector per modality, and a gate decides how much EUS to mix in.
+  With no EUS, the gate falls back to the WLE vector. Modality dropout (p 0.3) trains that case
+  on paired patients too.
+- **Warm start.** The two-tower model starts from the WLE-only and EUS-only models of the same
+  fold and seed.
+
+<details>
+<summary><b>More diagrams:</b> the fusion operators tried, the detectors, box-free inference, the open-data encoder</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_fusion_variants_dark.png">
+  <img alt="Fusion operators: concatenation, bilinear pooling, symmetric attention, frame cross-attention, bidirectional FiLM, late fusion with echo features" src="docs/figures/arch_fusion_variants.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_detectors_dark.png">
+  <img alt="Faster R-CNN with FPN and the one-stage FCOS and YOLO11 detectors" src="docs/figures/arch_detectors.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_box_free_dark.png">
+  <img alt="A lesion detector trained inside each outer fold replaces the annotated box at test time" src="docs/figures/arch_box_free.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/arch_open_pretraining_dark.png">
+  <img alt="Continued DINO pretraining of DINOv2 ViT-L/14 on HyperKvasir and REAL-Colon" src="docs/figures/arch_open_pretraining.png">
+</picture>
+
+</details>
+
+The diagrams are drawn from the code by `experiments/src/85_architecture_diagrams.py`. Each PNG in
+`docs/figures/` has a vector PDF and SVG next to it, for a 190 mm journal page.
 
 ## Results
 
@@ -69,6 +114,11 @@ logistic model on 11 grey-level statistics of the EUS lesion box against a ring 
 
 The jointly trained two-tower does not improve subtype over GutCore WLE alone (0.520 vs 0.563).
 
+These EUS results crop at the annotators' lesion boxes. With boxes from a lesion detector trained
+inside each fold instead (82), the late GutCore + USFM + echo model falls on EUS patients from
+0.601 to 0.552 (Holm p 0.018), and on rectal EUS patients from 0.536 to 0.448 (p 0.010). WLE results
+do not change. See "Is it leak-free?" below.
+
 ### 4. It holds at unseen centres
 
 <picture>
@@ -85,6 +135,28 @@ Here the models are trained on Center-1 only and tested on the 104 patients from
 - **EUS models:** USFM, the two-tower and the late average all stay within noise of GutCore here.
   None of those comparisons is significant.
 
+### Is it leak-free?
+
+Yes for every number above. The audit is in the paper branch's
+[`PAPER_PACK.md` §7.1](../../blob/paper/paper/PAPER_PACK.md).
+
+- **Splits and training.** The patient-level splits were rebuilt from the raw roster, and they
+  match every saved prediction archive and recorded fold. Class weights come from fit patients
+  only, and checkpoints and early stopping come from the select split. Warm starts load the
+  single-modality runs of the same seed and fold. No duplicate frames cross patients. Every fold
+  rescores exactly to its recorded score.
+- **Choosing the design on the same cohort (84).** This inflates the results slightly. Picking
+  the winner on bootstrap resamples and scoring it on the patients left out costs 0.003 binary
+  AUROC, 0.012 binary balanced accuracy and 0.034 subtype balanced accuracy. The binary winner is
+  stable. The subtype winner (GutCore WLE, 0.563) leads the runner-up by only 0.003, so which
+  subtype design is best is partly noise.
+- **Annotated boxes (82).** A Faster R-CNN lesion detector, trained on each fold's fit patients,
+  reaches a mean top-box IoU of 0.772 on WLE and 0.681 on EUS. With its boxes, WLE scores do not
+  change, but EUS subtype drops (result 3).
+- **Analyses that do leak** are not used here. They are listed in the audit: stacked
+  image + clinical models, fitted operating points and calibration, and the earlier
+  predicted-crop classifiers.
+
 ### What did not help
 
 These are kept in the [`paper`](../../tree/paper) branch with their tables.
@@ -96,8 +168,18 @@ These are kept in the [`paper`](../../tree/paper) branch with their tables.
 | WiSE-FT | No effect. |
 | Continued pretraining (DIET-CP) | No gain on GutCore. |
 | Cross-attention, FiLM, MLB/MFB fusion; cross-modal alignment | No gain over the gated head or late fusion. |
+| Balanced softmax on fine-tuned GutCore | Subtype 0.528 vs 0.563 with weighted cross-entropy (Holm p 0.25). |
+| Hierarchical balanced softmax (NET first, then grade) | Subtype 0.561 vs 0.563. NET G2 recall 11/44 vs 7/44, not significant (Holm p 0.29). |
 | Site-information erasure (LEACE) | Lowers subtype accuracy. |
-| Lesion crops from a weak localiser instead of annotated boxes | Worse than whole frames for EUS. |
+| Crops at a trained detector's boxes instead of annotated boxes (82) | WLE: no change. EUS subtype: worse (result 3). |
+
+### In progress: an encoder pretrained only on open data
+
+GutCore's pretraining set is not published, so it could include CAD-SEL images. Experiment 83
+pretrains DINOv2-L further on public colonoscopy data (HyperKvasir; no CAD-SEL). With frozen
+features, it beats the released DINOv2-L on subtype: 0.471 vs 0.394 (Holm p 0.006). It is still
+below GutCore on binary AUROC: 0.847 vs 0.920 (Holm p < 0.001). Fine-tuning it inside the
+two-tower, and extending its pretraining with REAL-Colon, are running on the paper branch.
 
 ## Best models
 
@@ -168,6 +250,7 @@ python -m experiments.src.70_centre_transfer report         # result 4, WLE mode
 python -m experiments.src.70_centre_transfer report-eus     #           EUS and fusion models
 python -m experiments.src.51_phase1_comparisons             # all conditions
 python -m experiments.src.81_readme_figures                 # the charts above
+python -m experiments.src.85_architecture_diagrams          # the architecture diagrams
 ```
 
 The comparison scripts run on CPU from the committed predictions. Training needs a GPU: GutCore
@@ -181,16 +264,25 @@ experiments/src/34_…        trainer: nested CV, warm start, LoRA, held-out cen
 experiments/src/41_…        out-of-fold predictions and exact rescoring of every run
 experiments/src/44_…, 51_…  bootstrap statistics, Holm correction, condition registry
 experiments/src/59–75       encoder screens and the comparisons behind each result above
+experiments/src/81_…, 85_…  the README charts and the architecture diagrams
 experiments/results/        run JSONs (cluster_runs/), OOF predictions, comparison tables
-docs/figures/               the README charts
+docs/figures/               the README charts and diagrams (diagrams also as SVG and PDF)
 ```
+
+The lesion detector (82), the open-data encoder (83) and the selection-bias estimate (84) are on
+the [`paper`](../../tree/paper) branch. Their inputs, such as every candidate design's predictions
+and the detector boxes, are only kept there.
 
 ## Caveats
 
-- **Annotated boxes:** every lesion-crop result uses the dataset's annotated lesion boxes. A
-  deployable EUS pipeline needs a real detector.
+- **Annotated boxes:** every lesion-crop result uses the dataset's annotated lesion boxes. WLE
+  results hold with a trained detector's boxes; EUS subtype results drop (result 3).
+- **Same-cohort design choice:** the recipe was chosen on CAD-SEL itself. The bootstrap estimate
+  of that bias is small for binary and a few points for subtype (84). A confirmatory claim needs
+  a new cohort.
 - **GutCore pretraining overlap:** GutCore's pretraining set is not published. Overlap with
-  CAD-SEL looks unlikely (different countries and dates) but is not verified.
+  CAD-SEL looks unlikely (different countries and dates) but is not verified. The open-data
+  encoder (83) is the check.
 - **Small classes:** the held-out centres have 3 NET G2, 6 leiomyoma and 5 non-neoplastic
   patients, so subtype results there are descriptive.
 - **Non-commercial licences:** GutCore and USFM are licensed for non-commercial use only.
