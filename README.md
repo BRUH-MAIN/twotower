@@ -144,10 +144,11 @@ Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PA
 | Hierarchical balanced softmax (66) | 0.561 vs 0.563. NET G2 recall 11/44 vs 7/44, not significant (Holm 0.29) |
 | Lesion detector per outer fold (82) | WLE needs no boxes; EUS subtype does (above) |
 | HyperKvasir-pretrained DINOv2-L, frozen (83, 59) | Beats the released DINOv2-L on subtype: 0.471 vs 0.394 (Holm 0.006). Still below GutCore: binary AUROC 0.847 vs 0.920 (Holm < 0.001) |
+| Monocular depth features (86) | Depth Anything V2 maps of EUS frames are a smooth function of pixel position (median whole-frame R² 0.976), so they carry no lesion information: rectal EUS AUROC 0.496 alone. Added to the best late ensemble, EUS subtype goes 0.601 → 0.579 (Holm 0.50). WLE depth shape features add nothing to fine-tuned GutCore: subtype 0.564 vs 0.563, binary AUROC 0.911 vs 0.927 (Holm 0.093) |
 | **Round 7, running** | Fine-tunes the HyperKvasir encoder inside the two-tower (34). Continues its pretraining on HyperKvasir + REAL-Colon (83). Adds a released DINOv2-L control. Results will be added here |
 
-Sources: `experiments/results/66_finetuned_leads/`, `82_lesion_detector/` and
-`59_endoscopy_towers/hkv_dinov2_l/`.
+Sources: `experiments/results/66_finetuned_leads/`, `82_lesion_detector/`,
+`59_endoscopy_towers/hkv_dinov2_l/` and `86_depth_features/`.
 
 ## Experiment index
 
@@ -162,6 +163,7 @@ analyses that the audit found leaky. They are kept for the record and are not ci
 | 49–58 | Phase 1 | Clinical baseline (49), subgroups (50†), **51 condition registry and comparisons**, image + clinical (52†). Alignment and offline augmentation (53), fusion operators (54), leads (55), logit adjustment (56), cohort table (57), all-frames rescore (58) |
 | 59–80 | Encoders and leads | WLE towers (59), fusion methods (60), balanced softmax (61), **62 fine-tuned GutCore**, clinical fusion (63), hierarchical subtype (64), selective classification (65†), fine-tuned leads (66), ultrasound towers (67), DIET-CP (68). WLE-first cascade (69†), centre transfer (70), encoder combination (71), WiSE-FT (72), distillation (73), **74 echo features**, four-class (75). EUS context crop (76), radiomics (77), predicted boxes (78†), site erasure (79†), conformal (80†) |
 | 81–85 | Reporting and audit | README charts (81), **82 lesion detector**, **83 open-data pretraining**, **84 design-selection bias**, 85 architecture diagrams |
+| 86 | Leads | Monocular depth features from Depth Anything V2 for WLE and EUS (86) |
 
 ## Reproducing
 
@@ -213,7 +215,7 @@ committed predictions.
 
 ```
 cadsel/                    data, patient splits, two-tower model, fusion heads, detectors (models.py)
-experiments/src/           numbered experiments 01–85 (see the index above)
+experiments/src/           numbered experiments 01–86 (see the index above)
 experiments/results/       run JSONs (cluster_runs/), OOF predictions (41_…/oof/), every comparison table
 docs/figures/              README charts and architecture diagrams (PNG, plus SVG and PDF for the diagrams)
 docs/DETECTION_REPRODUCTION.md   the detection-baseline guide (the old README)

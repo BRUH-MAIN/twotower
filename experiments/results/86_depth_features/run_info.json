@@ -1,0 +1,16 @@
+{
+  "model": "depth-anything/Depth-Anything-V2-Small-hf",
+  "revision": "5426e4f0f36572d16453bbda7a8389317b1bef99",
+  "local_copy": true,
+  "weights_sha256": "3152477ce0d8d6978d76b995120de97cb5b928701fd0f817769f59e249a16b70",
+  "device": "cuda",
+  "frames_scored": {
+    "WLE": 2817,
+    "EUS": 2095
+  },
+  "frames_without_box": {
+    "WLE": 0,
+    "EUS": 0
+  },
+  "seconds": 1287.3
+}
