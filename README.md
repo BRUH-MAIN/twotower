@@ -145,10 +145,10 @@ Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PA
 | Lesion detector per outer fold (82) | WLE needs no boxes; EUS subtype does (above) |
 | HyperKvasir-pretrained DINOv2-L, frozen (83, 59) | Beats the released DINOv2-L on subtype: 0.471 vs 0.394 (Holm 0.006). Still below GutCore: binary AUROC 0.847 vs 0.920 (Holm < 0.001) |
 | Monocular depth features (86) | Depth Anything V2 maps of EUS frames are a smooth function of pixel position (median whole-frame R² 0.976), so they carry no lesion information: rectal EUS AUROC 0.496 alone. Added to the best late ensemble, EUS subtype goes 0.601 → 0.579 (Holm 0.50). WLE depth shape features add nothing to fine-tuned GutCore: subtype 0.564 vs 0.563, binary AUROC 0.911 vs 0.927 (Holm 0.093) |
-| HyperKvasir encoder fine-tuned inside the two-tower (round 7, 34, 66) | Below GutCore on WLE: binary AUROC 0.884 vs 0.927 (Holm 0.007), subtype 0.462 vs 0.563 (Holm 0.002). Fine-tuning lifts binary AUROC over its frozen heads (0.847) but not subtype (0.471). With USFM, subtype is on par: 0.514 vs 0.520 (Holm 0.86). It finds NET G2 far more often: 19/44 vs 7/44 on WLE (Holm 0.001) |
+| HyperKvasir encoder fine-tuned inside the two-tower (round 7, 34, 66) | Below GutCore on WLE: binary AUROC 0.884 vs 0.927 (Holm 0.007), subtype 0.462 vs 0.563 (Holm 0.002). Fine-tuning lifts binary AUROC over its frozen heads (0.847) but not subtype (0.471). With USFM, subtype is on par: 0.514 vs 0.520 (Holm 0.86). It calls NET G2 far more often (19/44 vs 7/44, Holm 0.001), but only by moving the G1/G2 boundary: NET G1 recall falls from 0.85 to 0.51. Averaging it with GutCore (66 `hkv_ensemble`, exploratory) changes nothing: subtype 0.569 vs 0.563, NET G2 9/44 vs 7/44 (Holm 0.86), rectal binary AUROC 0.851 vs 0.818 (Holm 0.26) |
 | **Round 7, running** | Continues the encoder's pretraining on HyperKvasir + REAL-Colon (83), then fine-tunes it the same way. Adds a released DINOv2-L control. Results will be added here |
 
-Sources: `experiments/results/66_finetuned_leads/` (incl. `hkv_wle/`, `hkv_mixed/`), `82_lesion_detector/`,
+Sources: `experiments/results/66_finetuned_leads/` (incl. `hkv_wle/`, `hkv_mixed/`, `hkv_ensemble/`), `82_lesion_detector/`,
 `59_endoscopy_towers/hkv_dinov2_l/` and `86_depth_features/`.
 
 ## Experiment index

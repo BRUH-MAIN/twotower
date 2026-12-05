@@ -8,7 +8,12 @@ NET G2 recall.
 Round 7 (Claude, 2026-12-04): ``hkv_wle`` compares fine-tuned WLE-only towers, ``hkv_mixed`` the
 warm-started two-towers with the USFM EUS tower, both tasks: DINOv2-L after 83's continued pretraining
 on HyperKvasir (hkv) against GutCore, and, once their runs exist, against the released DINOv2-L (dinov2)
-and HyperKvasir + REAL-Colon (hkvrc) against hkv."""
+and HyperKvasir + REAL-Colon (hkvrc) against hkv.
+
+Round 7 follow-up (Claude, 2026-12-05): ``hkv_ensemble`` averages the class probabilities of fine-tuned
+GutCore and hkv (equal weights, fixed in advance; nothing is tuned on the test folds), for the WLE-only
+models and for the warm-started two-towers, and compares each average with GutCore alone. Exploratory:
+the idea came from these same CV results (hkv recalls NET G2 far more often than GutCore)."""
 from __future__ import annotations
 
 import argparse
@@ -35,7 +40,7 @@ def source(run, paired, probs=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("variant", choices=("xattn", "lora", "lpft", "lora_eus", "bsm", "hierbsm", "mixed_bsm",
-                                            "hkv_wle", "hkv_mixed"))
+                                            "hkv_wle", "hkv_mixed", "hkv_ensemble"))
     args = parser.parse_args()
     groups = e51.load_conditions(("dinov3_vits16", "usfm_vitb16", "gutcore_vitl14", *ENDO_ARMS.values()))
     for task in screen.e49.TASKS:
@@ -68,6 +73,34 @@ def main():
 
             sources = {name: (lambda a: lambda s: arm_source(a, s))(arm) for name, arm in arms.items()}
             screen.compare(OUT / args.variant / task, task, sources, contrasts,
+                           recall_classes=("NET_G2",) if task == "subtype" else ())
+            continue
+        if args.variant == "hkv_ensemble":
+            arms = {"gutcore": runs("wle_model", "gutcore_vitl14"), "hkv": runs("wle_model", "hkv_dinov2_vitl14"),
+                    "gutcore_2t": runs("mixed_usfm_vitb16", "gutcore_vitl14"),
+                    "hkv_2t": runs("mixed_usfm_vitb16", "hkv_dinov2_vitl14")}
+
+            def arm_source(name, seed):
+                arm = arms[name][seed]
+                if not np.array_equal(gated[seed]["patient_key"], arm["patient_key"]):
+                    raise ValueError(f"Paired-population index changes for {name}, {task}, {seed}")
+                paired = gated[seed]["paired"]
+                if name.endswith("_2t") and not np.array_equal(arm["paired"], paired):
+                    raise ValueError(f"EUS availability differs from the DINOv3 two-tower for {name}, {task}, {seed}")
+                return source(arm, paired)
+
+            def average(a, b, seed):
+                x, y = arm_source(a, seed), arm_source(b, seed)
+                for col in ("patient_key", "fold", "y"):
+                    if not np.array_equal(x[col], y[col]):
+                        raise ValueError(f"{a} and {b} disagree on {col} for {task}, {seed}")
+                return dict(x, probs=(x["probs"] + y["probs"]) / 2)
+
+            sources = {name: (lambda n: lambda s: arm_source(n, s))(name) for name in arms}
+            sources["gutcore+hkv"] = lambda s: average("gutcore", "hkv", s)
+            sources["gutcore_2t+hkv_2t"] = lambda s: average("gutcore_2t", "hkv_2t", s)
+            screen.compare(OUT / args.variant / task, task, sources,
+                           [("gutcore+hkv", "gutcore"), ("gutcore_2t+hkv_2t", "gutcore_2t")],
                            recall_classes=("NET_G2",) if task == "subtype" else ())
             continue
         if args.variant == "xattn":
