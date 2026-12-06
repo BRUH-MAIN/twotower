@@ -147,7 +147,7 @@ Yes for every number above. The audit is in the paper branch's
   rescores exactly to its recorded score.
 - **Choosing the design on the same cohort (84).** This inflates the results slightly. Picking
   the winner on bootstrap resamples and scoring it on the patients left out costs 0.003 binary
-  AUROC, 0.012 binary balanced accuracy and 0.034 subtype balanced accuracy. The binary winner is
+  AUROC, 0.015 binary balanced accuracy and 0.035 subtype balanced accuracy. The binary winner is
   stable. The subtype winner (GutCore WLE, 0.563) leads the runner-up by only 0.003, so which
   subtype design is best is partly noise.
 - **Annotated boxes (82).** A Faster R-CNN lesion detector, trained on each fold's fit patients,
@@ -172,14 +172,24 @@ These are kept in the [`paper`](../../tree/paper) branch with their tables.
 | Hierarchical balanced softmax (NET first, then grade) | Subtype 0.561 vs 0.563. NET G2 recall 11/44 vs 7/44, not significant (Holm p 0.29). |
 | Site-information erasure (LEACE) | Lowers subtype accuracy. |
 | Crops at a trained detector's boxes instead of annotated boxes (82) | WLE: no change. EUS subtype: worse (result 3). |
+| Monocular depth features, Depth Anything V2 (86) | EUS depth maps follow pixel position, not the lesion. No gain on WLE or EUS. |
 
-### In progress: an encoder pretrained only on open data
+### An encoder pretrained only on open data
 
 GutCore's pretraining set is not published, so it could include CAD-SEL images. Experiment 83
-pretrains DINOv2-L further on public colonoscopy data (HyperKvasir; no CAD-SEL). With frozen
-features, it beats the released DINOv2-L on subtype: 0.471 vs 0.394 (Holm p 0.006). It is still
-below GutCore on binary AUROC: 0.847 vs 0.920 (Holm p < 0.001). Fine-tuning it inside the
-two-tower, and extending its pretraining with REAL-Colon, are running on the paper branch.
+pretrains DINOv2-L further on public colonoscopy data only: HyperKvasir, then HyperKvasir +
+REAL-Colon (230,079 images, no CAD-SEL).
+
+- **Frozen features.** Adding REAL-Colon lifts binary AUROC from 0.847 to 0.887 (Holm p < 0.001),
+  but GutCore stays ahead: 0.920 (Holm p 0.042). In the rectum the two are level: 0.794 vs 0.807.
+- **Fine-tuned inside the two-tower.** The open-data encoder stays below GutCore on all patients:
+  WLE binary AUROC 0.887 vs 0.927 (Holm p 0.030), WLE subtype 0.482 vs 0.563 (Holm p 0.033). In
+  the rectum it is level: WLE binary AUROC 0.807 vs 0.818. Once fine-tuned, the HyperKvasir
+  encoder is no better than the released DINOv2-L either (binary AUROC 0.884 vs 0.881).
+
+An encoder that cannot have seen CAD-SEL is level with GutCore in the rectum and 0.03–0.04 AUROC
+behind it overall. The remaining gap may come from the rest of GutCore's (unpublished)
+pretraining data or from overlap with CAD-SEL; these runs cannot tell the two apart.
 
 ## Best models
 
