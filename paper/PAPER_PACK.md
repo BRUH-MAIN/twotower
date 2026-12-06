@@ -588,11 +588,11 @@ An independent audit (Codex) was followed by a second pass that added the round-
 | 25 legacy runs | the scored fold picked the checkpoint | nested runs only; 34 now requires `--inner-val-fraction` explicitly |
 
 **Inflation that is not leakage:**
-- **Design selection (experiment 84, `experiments/results/84_selection_bias/`).** The candidate set is every nested design scored on all 641 patients at 3 seeds: 42 binary and 45 subtype candidates. The bootstrap picks the winner on resampled patients and scores it on the patients left out. It gives:
+- **Design selection (experiment 84, `experiments/results/84_selection_bias/`).** The candidate set is every nested design scored on all 641 patients at 3 seeds: 47 binary and 50 subtype candidates (rerun 2026-12-06 with the round-7 encoders). The bootstrap picks the winner on resampled patients and scores it on the patients left out. It gives:
   - Binary AUROC: about 0.003 below the full-data winner (two-tower GutCore + USFM, 0.943); its lead is 0.010.
-  - Binary balanced accuracy: about 0.012 below (0.860).
-  - Subtype balanced accuracy: about 0.034 below (GutCore WLE, 0.564; the top two designs differ by 0.003).
-  - On rectal patients the selected design scores 0.865 / 0.708 / 0.416, against the full-data winner's 0.871 / 0.734 / 0.457.
+  - Binary balanced accuracy: about 0.015 below (0.860).
+  - Subtype balanced accuracy: about 0.035 below (GutCore WLE, 0.564; the top two designs differ by 0.003).
+  - On rectal patients the selected design scores 0.864 / 0.707 / 0.416, against the full-data winner's 0.871 / 0.734 / 0.457.
   - So binary rankings are stable, while the subtype "best design" is partly noise. Choices made before the nested protocol (lesion crop, freeze policy, learning rate) are not in the candidate set, so this is a lower bound.
 - **Annotated (oracle) boxes (82).** The trained detector localises well: per-patient top-box IoU is 0.772 on WLE and 0.681 on EUS. On WLE, predicted boxes change nothing: binary balanced accuracy 0.864 vs 0.854 annotated, subtype 0.562 vs 0.563. On EUS subtype the boxes matter, so those results are conditional on annotation:
   - USFM EUS-only, rectal patients: 0.329 vs 0.453 (Holm p 0.040).

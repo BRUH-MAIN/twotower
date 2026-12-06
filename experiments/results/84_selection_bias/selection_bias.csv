@@ -1,4 +1,4 @@
 task,metric,n_candidates,winner,apparent,optimism,corrected,oob_selected,oob_winner,selection_cost,n_oob,runner_up_gap,rectal_apparent,rectal_oob_selected
-binary,auroc,42,gutcore_vitl14__freeze-partial__fusion-gated__loss-weighted_ce__moddrop0.3__mf4__ep100__es20__lesioncrop__nested0.2__eus-usfm_vitb16__warmstart__keep1,0.9435,0.0004,0.9431,0.9413,0.9441,0.0029,1000,0.01,0.8712,0.8647
-binary,bal,42,gutcore_vitl14__freeze-partial__fusion-gated__loss-weighted_ce__moddrop0.3__mf4__ep100__es20__lesioncrop__nested0.2__eus-usfm_vitb16__warmstart__keep1,0.8599,0.005,0.8549,0.8472,0.8596,0.0124,1000,0.0027,0.7335,0.708
-subtype,bal,45,gutcore_vitl14__freeze-partial__fusion-gated__loss-weighted_ce__moddrop0.3__mf4__ep100__es20__lesioncrop__nested0.2__mod-WLE,0.5635,0.013,0.5504,0.5301,0.5642,0.0341,1000,0.0027,0.4571,0.4163
+binary,auroc,47,gutcore_vitl14__freeze-partial__fusion-gated__loss-weighted_ce__moddrop0.3__mf4__ep100__es20__lesioncrop__nested0.2__eus-usfm_vitb16__warmstart__keep1,0.9435,0.0004,0.9431,0.9409,0.9441,0.0032,1000,0.01,0.8712,0.8642
+binary,bal,47,gutcore_vitl14__freeze-partial__fusion-gated__loss-weighted_ce__moddrop0.3__mf4__ep100__es20__lesioncrop__nested0.2__eus-usfm_vitb16__warmstart__keep1,0.8599,0.0053,0.8546,0.8451,0.8596,0.0145,1000,0.0027,0.7335,0.7066
+subtype,bal,50,gutcore_vitl14__freeze-partial__fusion-gated__loss-weighted_ce__moddrop0.3__mf4__ep100__es20__lesioncrop__nested0.2__mod-WLE,0.5635,0.0131,0.5504,0.5294,0.5642,0.0348,1000,0.0027,0.4571,0.4155
