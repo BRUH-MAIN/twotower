@@ -55,6 +55,11 @@ batch plus a queue of the last ``ALIGN_QUEUE`` descriptors of each stream.
 Only patients with both streams take part; it is computed before modality
 dropout.
 
+Pooling ablation (experiment 87, Claude 2026-12-06): ``--pool mean`` replaces
+each stream's attention pooling over frames with a plain mean over its real
+frames (run tag ``__poolmean``). With ``--warm-start`` the towers then come from
+the ``__poolmean`` single-modality runs.
+
     python -m experiments.src.34_joint_fusion_train --task subtype --seed 42
     python -m experiments.src.34_joint_fusion_train --task binary --backbone resnet50 \\
         --freeze none --lesion-crop --epochs 100 --early-stop-patience 20 --inner-val-fraction 0.2
@@ -262,7 +267,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
         unfreeze_last_n=args.unfreeze_last_n, modalities=mods,
         aux_heads=args.aux_weight > 0 or args.ogm_alpha > 0, aux_detach=args.ogm_alpha > 0,
         tower_backbones=args.tower_backbones, align_dim=ALIGN_DIM if args.align_weight > 0 else 0,
-        film=args.film, hierarchical=args.loss == "hier_balanced_softmax",
+        film=args.film, hierarchical=args.loss == "hier_balanced_softmax", pool=args.pool,
     ).to(device)
     queue = AlignQueue(mods) if args.align_weight > 0 else None
     if args.frozen_towers:
@@ -421,7 +426,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     "dataset": spec.name, "modalities": mods,
                     "tower_backbones": args.tower_backbones, "frozen_towers": args.frozen_towers,
                     "align_dim": ALIGN_DIM if args.align_weight > 0 else 0, "film": args.film,
-                    "hierarchical": args.loss == "hier_balanced_softmax",
+                    "hierarchical": args.loss == "hier_balanced_softmax", "pool": args.pool,
                 }, ckpt_dir / f"fold{fold_idx}_best.pt")
         history.append({"epoch": epoch + 1, "train_loss": train_loss, "val_loss": val_loss,
                          "lr": lr, "backbone_lr": backbone_lr, "acc": acc, "bal": bal})
@@ -531,6 +536,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "(run tag __bsm). hier_balanced_softmax (CAD-SEL subtype): 7-logit head, balanced "
                         "softmax on NET vs other, NET grade and other subtype; at eval the 5 combined "
                         "log-probabilities (run tag __hierbsm; experiment 64's loss, fine-tuned)")
+    p.add_argument("--pool", choices=["attention", "mean"], default="attention",
+                   help="each stream's pooling over its frames: attention (default) or a plain mean over the "
+                        "real frames (run tag __poolmean; experiment 87's ablation)")
     p.add_argument("--max-frames", type=int, default=4)
     p.add_argument("--lesion-crop", action="store_true",
                     help="crop each frame to its lesion box + 10%% context padding before "
@@ -681,6 +689,8 @@ def main() -> None:
                          "(its 7-logit head differs from the single-modality runs')")
     if args.film and len(args.mods) != 2:
         raise SystemExit("--film conditions one stream on the other; it needs two modalities")
+    if args.pool != "attention" and args.fusion == "xattn":
+        raise SystemExit("--fusion xattn pools its attended tokens with attention; it takes no --pool option")
     if args.frozen_towers and not args.warm_start:
         raise SystemExit("--frozen-towers keeps warm-started towers fixed; add --warm-start")
     if args.lp_epochs and (args.freeze == "none" or args.frozen_towers or args.warm_start
@@ -737,6 +747,7 @@ def main() -> None:
         f"{'__bsm' if args.loss == 'balanced_softmax' else ''}"
         f"{'__hierbsm' if args.loss == 'hier_balanced_softmax' else ''}"
         f"{'' if args.lp_epochs == 0 else f'__lpft{args.lp_epochs}'}"
+        f"{'__poolmean' if args.pool == 'mean' else ''}"
         f"{'__paired' if args.paired_only else ''}"
         f"{'' if not args.external_test_centres else '__ext-' + _centre_tag(args.external_test_centres)}"
         f"{'' if args.dataset == 'cadsel' else '__ds-' + args.dataset}"
@@ -848,7 +859,7 @@ def main() -> None:
             "warm_start_from": args.single_runs,
             "eus_backbone": args.eus_backbone, "tower_backbones": args.tower_backbones,
             "frozen_towers": args.frozen_towers, "align_weight": args.align_weight, "film": args.film,
-            "lp_epochs": args.lp_epochs,
+            "lp_epochs": args.lp_epochs, "pool": args.pool,
             "align": ({"dim": ALIGN_DIM, "temperature": ALIGN_TEMP, "queue": ALIGN_QUEUE}
                       if args.align_weight > 0 else None),
             "batch_size": args.batch_size, "grad_accum": args.grad_accum,

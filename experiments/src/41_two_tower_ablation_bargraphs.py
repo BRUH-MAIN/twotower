@@ -201,7 +201,8 @@ def score_run(run: dict, fold_inputs: list[dict], device: torch.device) -> dict:
                                     tower_backbones=ck.get("tower_backbones"),
                                     align_dim=ck.get("align_dim", 0),
                                     film=ck.get("film", False),
-                                    hierarchical=ck.get("hierarchical", False)).to(device).eval()
+                                    hierarchical=ck.get("hierarchical", False),
+                                    pool=ck.get("pool", "attention")).to(device).eval()
         model.load_checkpoint_state(ck["model_state_dict"])
         inp = fold_inputs[k]
         for images, masks in inp["batches"]:

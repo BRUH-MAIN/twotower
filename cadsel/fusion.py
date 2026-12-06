@@ -252,16 +252,30 @@ def load_features(path: Path) -> dict[str, PatientFeatures]:
 # The fusion head
 # ---------------------------------------------------------------------------
 class AttentionPool(nn.Module):
-    """Attention-weighted mean over a patient's frames for one modality."""
+    """Attention-weighted mean over a patient's frames for one modality.
 
-    def __init__(self, in_dim: int, hidden: int = 128) -> None:
+    ``mode="mean"`` takes the plain mean over the real frames instead (the pooling
+    ablation, experiment 87). The scoring MLP is still built there, unused, so every
+    other parameter of the model initialises exactly as in the attention model of the
+    same seed, and checkpoints keep the same keys."""
+
+    MODES = ("attention", "mean")
+
+    def __init__(self, in_dim: int, hidden: int = 128, mode: str = "attention") -> None:
         super().__init__()
+        if mode not in self.MODES:
+            raise ValueError(f"unknown pooling mode {mode!r}; expected one of {self.MODES}")
+        self.mode = mode
         self.score = nn.Sequential(
             nn.Linear(in_dim, hidden), nn.Tanh(), nn.Linear(hidden, 1)
         )
 
     def forward(self, frames: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """``frames`` (B, T, D), ``mask`` (B, T) with 1 for real frames."""
+        if self.mode == "mean":
+            # a patient with no frames in this modality gets a zero vector, as below
+            real = (mask > 0.5).to(frames.dtype).unsqueeze(-1)  # (B, T, 1)
+            return (frames * real).sum(dim=1) / real.sum(dim=1).clamp(min=1.0)
         logits = self.score(frames).squeeze(-1)              # (B, T)
         logits = logits.masked_fill(mask < 0.5, float("-inf"))
         # A patient with no frames in this modality has an all-masked row; softmax
@@ -379,6 +393,9 @@ class FusionHead(nn.Module):
 
     ``in_dim`` is one feature size for every stream, or ``{modality: size}``
     when the towers differ (e.g. a DINOv3 WLE tower and a ViT-B EUS tower).
+
+    ``pool`` is each stream's pooling over its frames: ``"attention"`` (the
+    default) or ``"mean"`` (see ``AttentionPool``).
     """
 
     def __init__(
@@ -394,10 +411,13 @@ class FusionHead(nn.Module):
         aux_detach: bool = False,
         align_dim: int = 0,
         film: bool = False,
+        pool: str = "attention",
     ) -> None:
         super().__init__()
         if len(modalities) not in (1, 2):
             raise ValueError(f"FusionHead takes one or two modalities, got {list(modalities)}")
+        if pool != "attention" and fusion == "xattn":
+            raise ValueError("fusion 'xattn' pools its attended tokens with attention; it takes no pool option")
         self.modalities = list(modalities)
         self.modality_dropout = modality_dropout
         dims = {m: in_dim[m] if isinstance(in_dim, Mapping) else in_dim for m in self.modalities}
@@ -405,7 +425,7 @@ class FusionHead(nn.Module):
             m: nn.Sequential(nn.Linear(dims[m], hidden), nn.ReLU(), nn.Dropout(dropout))
             for m in self.modalities
         })
-        self.pools = nn.ModuleDict({m: AttentionPool(dims[m]) for m in self.modalities})
+        self.pools = nn.ModuleDict({m: AttentionPool(dims[m], mode=pool) for m in self.modalities})
         if len(self.modalities) == 1:
             self.fuse = None
         elif fusion == "gated":

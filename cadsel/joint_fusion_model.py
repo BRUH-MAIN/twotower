@@ -392,8 +392,9 @@ class JointTwoTowerModel(nn.Module):
                  dropout: float = 0.3, unfreeze_last_n: int = 4, modalities=None,
                  aux_heads: bool = False, aux_detach: bool = False,
                  tower_backbones: dict | None = None, align_dim: int = 0,
-                 film: bool = False, hierarchical: bool = False) -> None:
+                 film: bool = False, hierarchical: bool = False, pool: str = "attention") -> None:
         super().__init__()
+        # pool: "attention" (default) or "mean" over each stream's frames (cadsel.fusion.AttentionPool)
         # hierarchical (CAD-SEL subtype only): the head emits 7 logits, NET-vs-other (2), NET grade
         # (2: G1, G2) and other subtype (3); see ``hierarchical_log_probs``
         if hierarchical and n_classes != 5:
@@ -415,7 +416,7 @@ class JointTwoTowerModel(nn.Module):
             self.feat_dims, 7 if hierarchical else n_classes,
             modality_dropout=modality_dropout, fusion=fusion, dropout=dropout,
             modalities=self.modalities, aux_heads=aux_heads, aux_detach=aux_detach, align_dim=align_dim,
-            film=film,
+            film=film, pool=pool,
         )
 
     def checkpoint_state(self) -> dict:

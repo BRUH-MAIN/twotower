@@ -128,6 +128,12 @@ CONDITIONS["wle_model_hierbsm"] = r"__loss-hier_balanced_softmax__.*__lesioncrop
 # Round 7's towers (dinov2_vitl14, hkv_dinov2_vitl14, hkvrc_dinov2_vitl14; Claude 2026-12-04) are new backbones
 # under the existing conditions: WLE only is wle_model, the warm-started two-tower with USFM is mixed_usfm_vitb16.
 # load_conditions((..., "hkv_dinov2_vitl14")) picks them up; 66 hkv_wle / hkv_mixed compares them.
+# mean pooling over frames instead of attention pooling (34 --pool mean, tag __poolmean; experiment 87,
+# Claude 2026-12-06): GutCore WLE only, USFM EUS only, and their warm-started two-tower
+CONDITIONS["wle_model_poolmean"] = r"__lesioncrop__nested0\.2__poolmean__mod-WLE$"
+CONDITIONS["eus_model_poolmean"] = r"__lesioncrop__nested0\.2__poolmean__mod-EUS$"
+CONDITIONS["mixed_usfm_vitb16_poolmean"] = (
+    r"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__poolmean__eus-usfm_vitb16__warmstart__keep1$")
 # frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
 for _bb in ("usfm_vitb16",):
     CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
