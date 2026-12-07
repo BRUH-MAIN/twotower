@@ -207,6 +207,54 @@ def warm_start(model, args, fold_idx: int) -> None:
         print(f"    fold {fold_idx}: {m} tower from {args.single_runs[m]} ({len(part)} tensors)", flush=True)
 
 
+class WeightEMA:
+    """--ema DECAY (weight-editing lead 4, Claude 2026-12-07): an exponential moving average of the
+    trainable weights, ema = DECAY * ema + (1 - DECAY) * weight after every optimizer step, starting
+    from the weights before the first step (the warm start, if any). Every select-split evaluation runs
+    on the averaged weights, so they pick the best epoch, drive the LR plateau schedule and early
+    stopping, and are what fold<k>_best.pt holds; training itself continues on the live weights.
+    Float buffers (BatchNorm running statistics in CNN towers) are averaged too; integer buffers
+    follow the live model. The trainable set is fixed when the average is created, before --lp-epochs
+    freezes the backbones for the head-only epochs."""
+
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = decay
+        live = model.state_dict(keep_vars=True)
+        trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+        buffers = {n for n, _ in model.named_buffers()}
+        self.live = {n: t for n, t in live.items()
+                     if n in trainable or (n in buffers and t.is_floating_point())}
+        self.shadow = {n: t.detach().clone() for n, t in self.live.items()}
+        self.backup = None
+
+    @torch.no_grad()
+    def update(self) -> None:
+        for n, t in self.live.items():
+            self.shadow[n].lerp_(t.detach(), 1.0 - self.decay)
+
+    @torch.no_grad()
+    def apply(self) -> None:
+        """Put the averaged weights into the model (keeping the live ones for restore)."""
+        self.backup = {n: t.detach().clone() for n, t in self.live.items()}
+        for n, t in self.live.items():
+            t.data.copy_(self.shadow[n])
+
+    @torch.no_grad()
+    def restore(self) -> None:
+        for n, t in self.live.items():
+            t.data.copy_(self.backup[n])
+        self.backup = None
+
+    def state_dict(self) -> dict:
+        return {"decay": self.decay, "shadow": self.shadow}
+
+    def load_state_dict(self, state: dict) -> None:
+        if state["decay"] != self.decay or state["shadow"].keys() != self.shadow.keys():
+            raise SystemExit("--ema: the resume state was written with another decay or trainable set")
+        for n, t in state["shadow"].items():
+            self.shadow[n].copy_(t)
+
+
 def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
              device: torch.device, fold_idx: int, ckpt_dir: Path | None) -> dict:
     n_classes = len(classes)
@@ -319,6 +367,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     history = []
     start_epoch = 0
     resume_path = (ckpt_dir / f"fold{fold_idx}_resume.pt") if ckpt_dir is not None else None
+    rs = None
     if resume_path is not None and resume_path.exists():
         rs = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_checkpoint_state(rs["model_state_dict"])
@@ -330,6 +379,9 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
               f"(best so far: bal={best['bal']:.4f} @ epoch {best['epoch']})", flush=True)
     elif args.warm_start:
         warm_start(model, args, fold_idx)
+    ema = WeightEMA(model, args.ema) if args.ema > 0 else None
+    if ema is not None and rs is not None:
+        ema.load_state_dict(rs["ema_state"])
     if start_epoch < args.lp_epochs:
         for p in lp_params:
             p.requires_grad_(False)
@@ -380,11 +432,15 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
+                if ema is not None:
+                    ema.update()
             train_loss_sum += float(main_loss.item()) * len(labels)
             train_n += len(labels)
         train_loss = train_loss_sum / max(train_n, 1)
 
         model.eval()
+        if ema is not None:
+            ema.apply()   # select on the averaged weights; restored after the best checkpoint is saved
         val_loss_sum, val_n = 0.0, 0
         all_probs, all_labels = [], []
         with torch.no_grad():
@@ -427,7 +483,10 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     "tower_backbones": args.tower_backbones, "frozen_towers": args.frozen_towers,
                     "align_dim": ALIGN_DIM if args.align_weight > 0 else 0, "film": args.film,
                     "hierarchical": args.loss == "hier_balanced_softmax", "pool": args.pool,
+                    "ema": args.ema,
                 }, ckpt_dir / f"fold{fold_idx}_best.pt")
+        if ema is not None:
+            ema.restore()
         history.append({"epoch": epoch + 1, "train_loss": train_loss, "val_loss": val_loss,
                          "lr": lr, "backbone_lr": backbone_lr, "acc": acc, "bal": bal})
         marker = " *" if improved else ""
@@ -442,6 +501,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                 "scheduler_state_dict": scheduler.state_dict(),
                 "scaler_state_dict": scaler.state_dict(),
                 "best": best, "history": history,
+                **({"ema_state": ema.state_dict()} if ema is not None else {}),
             }, resume_path)
 
         # with --lp-epochs, patience counts from the start of fine-tuning at the earliest
@@ -539,6 +599,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pool", choices=["attention", "mean"], default="attention",
                    help="each stream's pooling over its frames: attention (default) or a plain mean over the "
                         "real frames (run tag __poolmean; experiment 87's ablation)")
+    p.add_argument("--ema", type=float, default=0.0, metavar="DECAY",
+                   help="select, early-stop and checkpoint on an exponential moving average of the trainable "
+                        "weights with this per-step decay, e.g. 0.99 (run tag __ema<DECAY>; weight-editing lead 4). "
+                        "Default 0: off")
     p.add_argument("--max-frames", type=int, default=4)
     p.add_argument("--lesion-crop", action="store_true",
                     help="crop each frame to its lesion box + 10%% context padding before "
@@ -697,6 +761,8 @@ def main() -> None:
                            or not 0 < args.lp_epochs < args.epochs):
         raise SystemExit("--lp-epochs needs --freeze partial/lora, no --warm-start/--frozen-towers, "
                          "and fewer epochs than --epochs")
+    if not 0 <= args.ema < 1:
+        raise SystemExit("--ema: the decay must be in [0, 1)")
     if args.eus_backbone == args.backbone:
         args.eus_backbone = None
     if args.eus_backbone and (len(args.mods) != 2 or "EUS" not in args.mods):
@@ -748,6 +814,7 @@ def main() -> None:
         f"{'__hierbsm' if args.loss == 'hier_balanced_softmax' else ''}"
         f"{'' if args.lp_epochs == 0 else f'__lpft{args.lp_epochs}'}"
         f"{'__poolmean' if args.pool == 'mean' else ''}"
+        f"{'' if args.ema == 0 else f'__ema{args.ema:g}'}"
         f"{'__paired' if args.paired_only else ''}"
         f"{'' if not args.external_test_centres else '__ext-' + _centre_tag(args.external_test_centres)}"
         f"{'' if args.dataset == 'cadsel' else '__ds-' + args.dataset}"
@@ -859,7 +926,7 @@ def main() -> None:
             "warm_start_from": args.single_runs,
             "eus_backbone": args.eus_backbone, "tower_backbones": args.tower_backbones,
             "frozen_towers": args.frozen_towers, "align_weight": args.align_weight, "film": args.film,
-            "lp_epochs": args.lp_epochs, "pool": args.pool,
+            "lp_epochs": args.lp_epochs, "pool": args.pool, "ema": args.ema,
             "align": ({"dim": ALIGN_DIM, "temperature": ALIGN_TEMP, "queue": ALIGN_QUEUE}
                       if args.align_weight > 0 else None),
             "batch_size": args.batch_size, "grad_accum": args.grad_accum,

@@ -134,6 +134,12 @@ CONDITIONS["wle_model_poolmean"] = r"__lesioncrop__nested0\.2__poolmean__mod-WLE
 CONDITIONS["eus_model_poolmean"] = r"__lesioncrop__nested0\.2__poolmean__mod-EUS$"
 CONDITIONS["mixed_usfm_vitb16_poolmean"] = (
     r"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__poolmean__eus-usfm_vitb16__warmstart__keep1$")
+# selection on an exponential moving average of the weights (34 --ema 0.99, tag __ema0.99; weight-editing
+# lead 4, Claude 2026-12-07): GutCore WLE only, USFM EUS only, and their warm-started two-tower
+CONDITIONS["wle_model_ema"] = r"__lesioncrop__nested0\.2__ema0\.99__mod-WLE$"
+CONDITIONS["eus_model_ema"] = r"__lesioncrop__nested0\.2__ema0\.99__mod-EUS$"
+CONDITIONS["mixed_usfm_vitb16_ema"] = (
+    r"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__ema0\.99__eus-usfm_vitb16__warmstart__keep1$")
 # frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
 for _bb in ("usfm_vitb16",):
     CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"
