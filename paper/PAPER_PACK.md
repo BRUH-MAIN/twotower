@@ -62,6 +62,7 @@ Correction for the old report: `report/main.tex` line 101 says "NET_G1 alone is 
   - Only real frames are encoded; absent or padded frames get a zero descriptor.
   - Each tower outputs a pooled descriptor per frame: the CLS token for the ViTs, global pooling for the CNNs.
 - **Per-modality attention pooling** over a patient's frames: Linear(D→128) → tanh → Linear(128→1), then a masked softmax.
+  - A plain mean over the real frames performs the same when fine-tuned (round 8, §5.11).
 - **Per-modality encoder:** Linear(D→256) → ReLU → Dropout(0.3); multiplied by the modality's presence flag.
 - **Gated fusion** (`GatedFusion`): `g = σ(MLP([w, e, avail]))` and `h = g·proj([w, e]) + (1−g)·w`.
   - It falls back to WLE when EUS is absent.
@@ -476,6 +477,31 @@ Run on the laptop GPU (RTX 5060, 8 GB); the DINOv3 and EfficientNet EUS models a
 - **Caveats:** exploratory (the encoders were chosen after the earlier results); averaging needs no fitting, so there is no selection leakage; laptop vs cluster hardware differs between the encoders.
 - **Implication for the model:** the two-tower should be rebuilt with an ultrasound EUS tower (mixed towers); the averaged pair is the bar it has to clear.
 
+### 5.11 Attention pooling vs mean pooling over frames (round 8)
+
+Source: `experiments/results/87_mean_pooling/finetuned/` (`{wle_mixed,eus}/{binary,subtype}/{scores,versus}.csv`); code `experiments/src/87_mean_pooling.py`, run tag `__poolmean`.
+
+**Setup.** The fine-tuned headline recipe (GutCore WLE model, USFM EUS model, and the GutCore + USFM two-tower warm-started from both; partial fine-tuning, weighted CE, lesion crops) retrained with each tower's attention pooling replaced by a plain mean over the patient's real frames (up to 4; `34 --pool mean`).
+- Everything else is unchanged, including the initial weights of every other parameter at a given seed.
+- Same nested protocol, seeds 42/123/7 and 3-seed ensembles; paired patient bootstrap with Holm per panel (WLE model and two-tower on all patients; EUS model on EUS patients).
+- The attention arms are the existing runs (51 conditions `wle_model`, `eus_model`, `mixed_usfm_vitb16`).
+- 18 runs on one RTX 6000 Ada (cluster); 41 rescoring reproduced all 90 recorded fold scores exactly, on the cluster and again on the laptop.
+
+| Mean / attention, 3-seed ensembles | Binary bal | Binary AUROC | Subtype bal | Rectal binary AUROC |
+|---|---|---|---|---|
+| WLE model (GutCore), 641 patients | 0.856 / 0.854 | 0.938 / 0.927 | 0.551 / 0.563 | 0.851 / 0.818 |
+| Two-tower (GutCore + USFM), 641 patients | 0.863 / 0.860 | 0.936 / 0.943 | 0.519 / 0.520 | 0.843 / 0.871 |
+| EUS model (USFM), 421 patients with EUS | 0.746 / 0.760 | 0.832 / 0.844 | 0.490 / 0.488 | 0.717 / 0.756 |
+
+Rectal columns: 522 rectal patients for the WLE model and the two-tower, 361 rectal patients with EUS for the EUS model.
+
+- **No difference survives Holm** in any panel, metric or population (smallest Holm p 0.064: WLE model binary AUROC on the patients with EUS, +0.024 [+0.001, +0.050], unadjusted p 0.032).
+- **Differences on each model's full population (all patients; EUS patients for the EUS model) are at most 0.014 balanced accuracy**, in both directions; the bootstrap CIs are about ±0.02 to ±0.035 for binary and about ±0.05 to ±0.08 for subtype, so this is "no detectable effect", not a formal equivalence test.
+- **Rectum:** the largest point differences, in both directions: binary AUROC +0.033 (WLE), −0.028 (two-tower), −0.038 (EUS); EUS subtype balanced accuracy 0.405 vs 0.453 (−0.049 [−0.166, +0.076], Holm 0.43).
+- **NET G2 recall:** 7/44 vs 7/44 (WLE model), 4/44 vs 2/44 (two-tower, Holm 0.88), 4/26 vs 5/26 (EUS model, EUS patients).
+- **Implication:** with at most 4 frames per patient, the learned frame weights do no better than an average; the reported architecture keeps attention pooling (every other result uses it), and the paper can state that it is not what drives performance.
+- **Still open:** the frozen-feature arm of 87 (laptop) has not finished.
+
 ---
 
 ## 6. Does the model look at the lesion? (explainability and causal checks)
@@ -685,6 +711,7 @@ Caveats:
 | Predictions rely on lesion pixels | Retrained lesion-free models: 0.71 binary overall (location context), rectal AUROC 0.59 vs 0.79 with the lesion | **established inside the rectum**; overall performance partly reflects location context |
 | The result needs ground-truth lesion boxes | Nested full-frame two-tower matches crops on binary (0.811 vs 0.797) | **refuted for binary**; crops still help subtype and the rectum |
 | No centre shortcut in the DINOv3 embedding | Centre 5-NN bal 0.52 | moderate (Center-1 dominates) |
+| Attention pooling over frames is needed | Mean pooling matches it in the WLE, EUS and two-tower models on both tasks: full-population differences ≤ 0.014 balanced accuracy, smallest Holm p 0.064 (§5.11) | **not supported**: no detectable effect; CIs about ±0.02 to ±0.035 binary, ±0.05 to ±0.08 subtype |
 | The pipeline runs on another dataset | LIMUC QWK 0.847, remission bal 0.923 | weak: retrained on a different disease with one modality, so not external validation and no test of fusion |
 
 ---

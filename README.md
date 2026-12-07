@@ -136,7 +136,7 @@ Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PA
   boxes. For the best subtype ensemble, EUS patients drop from 0.601 to 0.552 (Holm 0.018) and
   rectal patients from 0.536 to 0.448 (Holm 0.010).
 
-## Rounds 6 and 7 (December 2026)
+## Rounds 6 to 8 (December 2026)
 
 | Lead | Result |
 |---|---|
@@ -149,9 +149,10 @@ Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PA
 | HyperKvasir + REAL-Colon DINOv2-L, frozen (round 7, 83, 59) | Five more DINO epochs on 230,079 HyperKvasir + REAL-Colon images, starting from the HyperKvasir encoder (more data and more training, so the two are not separated). Better than HyperKvasir alone on binary: AUROC 0.887 vs 0.847 (Holm < 0.001), rectal 0.794 vs 0.717 (Holm 0.002). Subtype barely moves: 0.487 vs 0.471 (Holm 1.0). Still below GutCore on binary AUROC, 0.887 vs 0.920 (Holm 0.042), but on par in the rectum: 0.794 vs 0.807 (Holm 1.0) |
 | HyperKvasir + REAL-Colon encoder fine-tuned inside the two-tower (round 7, 34, 66) | No better than the HyperKvasir encoder once fine-tuned: WLE binary AUROC 0.887 vs 0.884 (Holm 1.0), subtype 0.482 vs 0.462 (Holm 0.57). Still below GutCore on WLE: binary AUROC 0.887 vs 0.927 (Holm 0.030), subtype 0.482 vs 0.563 (Holm 0.033); with USFM, binary AUROC 0.915 vs 0.943 (Holm 0.020), subtype 0.495 vs 0.520 (Holm 1.0). In the rectum it is on par with GutCore: WLE binary AUROC 0.807 vs 0.818, subtype with USFM 0.434 vs 0.400 (both Holm ≥ 0.90). Its NET G2 recall (22/44 vs 7/44, Holm 0.004) again comes with NET G1 recall falling, 0.85 → 0.41 |
 | Released DINOv2-L fine-tuned, WLE (round 7 control, 34, 66) | After fine-tuning, the HyperKvasir encoder's frozen-feature lead over the released DINOv2-L is gone: binary AUROC 0.884 vs 0.881 (Holm 1.0), subtype 0.462 vs 0.431 (Holm 0.57). Only NET G2 recall differs (19/44 vs 6/44, Holm 0.004), with the same G1/G2 trade-off |
+| Mean pooling over frames instead of attention pooling (round 8, `34 --pool mean`, 87) | Attention pooling over a patient's frames (up to 4) adds nothing measurable; mean vs attention, 3-seed ensembles. Binary, all patients: WLE model balanced accuracy 0.856 vs 0.854, AUROC 0.938 vs 0.927; GutCore + USFM two-tower 0.863 vs 0.860, AUROC 0.936 vs 0.943; USFM EUS model (EUS patients) 0.746 vs 0.760, AUROC 0.832 vs 0.844. Subtype: 0.551 vs 0.563, 0.519 vs 0.520 and 0.490 vs 0.488. Rectal binary AUROC moves both ways: WLE 0.851 vs 0.818, two-tower 0.843 vs 0.871, EUS 0.717 vs 0.756. NET G2 recall 7/44 vs 7/44 (WLE), 4/44 vs 2/44 (two-tower). No difference survives Holm (smallest Holm p 0.064). 18 runs; all 90 folds rescore exactly. The frozen-feature arm (87 `frozen`) has not finished |
 
 Sources: `experiments/results/66_finetuned_leads/` (incl. `hkv_wle/`, `hkv_mixed/`, `hkv_ensemble/`), `82_lesion_detector/`,
-`59_endoscopy_towers/hkv_dinov2_l/`, `59_endoscopy_towers/hkvrc_dinov2_l/` and `86_depth_features/`.
+`59_endoscopy_towers/hkv_dinov2_l/`, `59_endoscopy_towers/hkvrc_dinov2_l/`, `86_depth_features/` and `87_mean_pooling/finetuned/`.
 
 ## Experiment index
 
@@ -166,7 +167,7 @@ analyses that the audit found leaky. They are kept for the record and are not ci
 | 49–58 | Phase 1 | Clinical baseline (49), subgroups (50†), **51 condition registry and comparisons**, image + clinical (52†). Alignment and offline augmentation (53), fusion operators (54), leads (55), logit adjustment (56), cohort table (57), all-frames rescore (58) |
 | 59–80 | Encoders and leads | WLE towers (59), fusion methods (60), balanced softmax (61), **62 fine-tuned GutCore**, clinical fusion (63), hierarchical subtype (64), selective classification (65†), fine-tuned leads (66), ultrasound towers (67), DIET-CP (68). WLE-first cascade (69†), centre transfer (70), encoder combination (71), WiSE-FT (72), distillation (73), **74 echo features**, four-class (75). EUS context crop (76), radiomics (77), predicted boxes (78†), site erasure (79†), conformal (80†) |
 | 81–85 | Reporting and audit | README charts (81), **82 lesion detector**, **83 open-data pretraining**, **84 design-selection bias**, 85 architecture diagrams |
-| 86 | Leads | Monocular depth features from Depth Anything V2 for WLE and EUS (86) |
+| 86–87 | Leads | Monocular depth features from Depth Anything V2 for WLE and EUS (86). Attention vs mean pooling over frames (87) |
 
 ## Reproducing
 
