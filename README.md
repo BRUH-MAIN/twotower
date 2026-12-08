@@ -136,7 +136,7 @@ Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PA
   boxes. For the best subtype ensemble, EUS patients drop from 0.601 to 0.552 (Holm 0.018) and
   rectal patients from 0.536 to 0.448 (Holm 0.010).
 
-## Rounds 6 to 8 (December 2026)
+## Rounds 6 to 9 (December 2026)
 
 | Lead | Result |
 |---|---|
@@ -150,9 +150,13 @@ Yes for the headline numbers. Full detail is in [`PAPER_PACK.md` §7.1](paper/PA
 | HyperKvasir + REAL-Colon encoder fine-tuned inside the two-tower (round 7, 34, 66) | No better than the HyperKvasir encoder once fine-tuned: WLE binary AUROC 0.887 vs 0.884 (Holm 1.0), subtype 0.482 vs 0.462 (Holm 0.57). Still below GutCore on WLE: binary AUROC 0.887 vs 0.927 (Holm 0.030), subtype 0.482 vs 0.563 (Holm 0.033); with USFM, binary AUROC 0.915 vs 0.943 (Holm 0.020), subtype 0.495 vs 0.520 (Holm 1.0). In the rectum it is on par with GutCore: WLE binary AUROC 0.807 vs 0.818, subtype with USFM 0.434 vs 0.400 (both Holm ≥ 0.90). Its NET G2 recall (22/44 vs 7/44, Holm 0.004) again comes with NET G1 recall falling, 0.85 → 0.41 |
 | Released DINOv2-L fine-tuned, WLE (round 7 control, 34, 66) | After fine-tuning, the HyperKvasir encoder's frozen-feature lead over the released DINOv2-L is gone: binary AUROC 0.884 vs 0.881 (Holm 1.0), subtype 0.462 vs 0.431 (Holm 0.57). Only NET G2 recall differs (19/44 vs 6/44, Holm 0.004), with the same G1/G2 trade-off |
 | Mean pooling over frames instead of attention pooling (round 8, `34 --pool mean`, 87) | Attention pooling over a patient's frames (up to 4) adds nothing measurable; mean vs attention, 3-seed ensembles. Binary, all patients: WLE model balanced accuracy 0.856 vs 0.854, AUROC 0.938 vs 0.927; GutCore + USFM two-tower 0.863 vs 0.860, AUROC 0.936 vs 0.943; USFM EUS model (EUS patients) 0.746 vs 0.760, AUROC 0.832 vs 0.844. Subtype: 0.551 vs 0.563, 0.519 vs 0.520 and 0.490 vs 0.488. Rectal binary AUROC moves both ways: WLE 0.851 vs 0.818, two-tower 0.843 vs 0.871, EUS 0.717 vs 0.756. NET G2 recall 7/44 vs 7/44 (WLE), 4/44 vs 2/44 (two-tower). No difference survives Holm (smallest Holm p 0.064). 18 runs; all 90 folds rescore exactly. The frozen-feature arm (87 `frozen`) has not finished |
+| Joint-to-unimodal anchoring of the two-tower (round 9, 88) | Moves one tower, or both, of the warm-started GutCore + USFM two-tower back toward its single-modality starting weights (a = 0 to 1, the jointly trained fusion head kept). The tower and a are chosen per fold on the select split; a ≠ 0 in 21 of 30 folds. No gain over the two-tower: binary balanced accuracy 0.865 vs 0.860 (Holm 1.0), AUROC 0.936 vs 0.943 (Holm 0.29); subtype 0.500 vs 0.520 (Holm 0.34), NET G2 4/44 vs 2/44 (Holm 0.96). Rectal: binary AUROC 0.849 vs 0.871 (Holm 0.16), subtype 0.362 vs 0.400 (Holm 0.31). Averaging the two single-modality models' probabilities stays ahead on subtype (0.551) |
+| Seed soups at held-out centres (round 9, 89) | Centre 1 → Centres 2–6 runs (104 test patients, 85 rectal); the three seeds share the training pool and the test set, so averaging their weights cannot leak. Averaging the three seeds' backbones (each seed keeps its own head) never beats the 3-seed ensemble. Binary balanced accuracy: WLE model 0.853 vs 0.897 (Holm 0.040, worse), EUS model 0.754 vs 0.789 (Holm 0.52), two-tower 0.847 vs 0.879 (Holm 0.52). Subtype rises, but not significantly: two-tower 0.555 vs 0.471, WLE model 0.531 vs 0.492 (Holm 0.81). Model Stock, which pulls the average back toward the pretrained weights (t ≈ 0.33–0.40), does worse: binary WLE 0.715 vs 0.897, two-tower 0.776 vs 0.879, EUS subtype 0.183 vs 0.502 (all Holm 0.006). Rectal binary: WLE soup 0.765 vs 0.853 (Holm 0.044) |
+| EMA of the weights for model selection (round 9, `34 --ema 0.99`, 90) | The select split, early stopping and the saved checkpoint use an exponential moving average of the weights (decay 0.99 per step). Balanced accuracy does not change: binary WLE model 0.850 vs 0.854, two-tower 0.864 vs 0.860 (Holm 1.0), EUS model (EUS patients) 0.775 vs 0.760 (p 0.45); subtype 0.524 vs 0.563 (Holm 0.20), 0.512 vs 0.520 (Holm 0.75) and 0.459 vs 0.488 (p 0.42). The WLE model loses its NET G2 calls: 0/44 vs 7/44 (Holm 0.006; rectal Holm 0.004). Rectal binary AUROC, WLE model: 0.851 vs 0.818 (Holm 0.28). 18 runs; all 90 folds rescore exactly |
 
 Sources: `experiments/results/66_finetuned_leads/` (incl. `hkv_wle/`, `hkv_mixed/`, `hkv_ensemble/`), `82_lesion_detector/`,
-`59_endoscopy_towers/hkv_dinov2_l/`, `59_endoscopy_towers/hkvrc_dinov2_l/`, `86_depth_features/` and `87_mean_pooling/finetuned/`.
+`59_endoscopy_towers/hkv_dinov2_l/`, `59_endoscopy_towers/hkvrc_dinov2_l/`, `86_depth_features/`, `87_mean_pooling/finetuned/`,
+`88_joint_anchoring/`, `89_external_soups/` and `90_ema_selection/`.
 
 ## Experiment index
 
@@ -167,7 +171,7 @@ analyses that the audit found leaky. They are kept for the record and are not ci
 | 49–58 | Phase 1 | Clinical baseline (49), subgroups (50†), **51 condition registry and comparisons**, image + clinical (52†). Alignment and offline augmentation (53), fusion operators (54), leads (55), logit adjustment (56), cohort table (57), all-frames rescore (58) |
 | 59–80 | Encoders and leads | WLE towers (59), fusion methods (60), balanced softmax (61), **62 fine-tuned GutCore**, clinical fusion (63), hierarchical subtype (64), selective classification (65†), fine-tuned leads (66), ultrasound towers (67), DIET-CP (68). WLE-first cascade (69†), centre transfer (70), encoder combination (71), WiSE-FT (72), distillation (73), **74 echo features**, four-class (75). EUS context crop (76), radiomics (77), predicted boxes (78†), site erasure (79†), conformal (80†) |
 | 81–85 | Reporting and audit | README charts (81), **82 lesion detector**, **83 open-data pretraining**, **84 design-selection bias**, 85 architecture diagrams |
-| 86–87 | Leads | Monocular depth features from Depth Anything V2 for WLE and EUS (86). Attention vs mean pooling over frames (87) |
+| 86–90 | Leads | Monocular depth features from Depth Anything V2 for WLE and EUS (86). Attention vs mean pooling over frames (87). Weight editing: joint-to-unimodal anchoring (88), seed soups at held-out centres (89), selection on an EMA of the weights (90) |
 
 ## Reproducing
 

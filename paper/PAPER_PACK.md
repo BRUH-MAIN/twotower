@@ -502,6 +502,32 @@ Rectal columns: 522 rectal patients for the WLE model and the two-tower, 361 rec
 - **Implication:** with at most 4 frames per patient, the learned frame weights do no better than an average; the reported architecture keeps attention pooling (every other result uses it), and the paper can state that it is not what drives performance.
 - **Still open:** the frozen-feature arm of 87 (laptop) has not finished.
 
+### 5.12 Weight editing: anchoring, seed soups and EMA selection (round 9)
+
+Sources: `experiments/results/88_joint_anchoring/`, `89_external_soups/` and `90_ema_selection/` (`{task}/{scores,versus}.csv`; 89 also `single_models.csv`); code `experiments/src/88_joint_anchoring.py`, `89_external_soups.py`, `90_ema_selection.py`, `34 --ema` (run tag `__ema0.99`).
+
+**Setup.** Three post-hoc or in-training edits of the fine-tuned headline models' weights (GutCore WLE model, USFM EUS model, and the GutCore + USFM two-tower warm-started from both). Each one is only leakage-free in one setting.
+- **Anchoring (88), inference only, nested CV.** One tower of the two-tower (WLE, EUS, or both with one a) moves along the straight line back to its single-modality warm start of the same task, seed and fold: θ(a) = θ_joint + a(θ_unimodal − θ_joint), a = 0, 0.1, …, 1, keeping the jointly trained fusion head. The tower and a are chosen per fold on that fold's select split (ties go to the smaller a); a = 0 reproduces the recorded scores exactly. The motivation was that averaging the two single-modality models' probabilities beats the jointly trained two-tower on subtype. Four contrasts with Holm: anchoring (chosen tower), WLE-only and EUS-only anchoring vs the two-tower, and anchoring vs that probability average.
+- **Seed soups (89), inference only, Centre 1 → Centres 2–6.** Cross-seed averaging leaks in the CV (the outer folds depend on the seed), but in the external runs the three seeds share the training pool and the 104 test patients. The heads start from a seed-specific random init, so only the backbones are averaged and each seed keeps its own head: a uniform soup, and Model Stock, which interpolates the mean toward the pretrained weights by t = N·cos/(1 + (N − 1)·cos) per tensor (mean t 0.33–0.40 here). Nothing is tuned (no clean select split); soup vs own and stock vs own, as 3-seed ensembles, for the three models (Holm over the six contrasts of a task). Centres 2–6 hold 3 NET G2 patients, so grade recall there is descriptive.
+- **EMA selection (90), retrained, nested CV.** `34 --ema 0.99` keeps an exponential moving average of the trainable weights (decay 0.99 per optimizer step, a half-life of about 1.4 epochs) and evaluates the select split, steps the LR schedule, early-stops and saves the checkpoint on the averaged weights; the EMA two-tower starts from the EMA single-modality runs. 18 runs on one RTX 6000 Ada (cluster); 41 rescoring reproduced all 90 recorded fold scores exactly, on the cluster and on the laptop. Holm per panel as in §5.11.
+
+| Edited / unedited, 3-seed ensembles | Binary bal | Binary AUROC | Subtype bal | Rectal binary bal |
+|---|---|---|---|---|
+| Anchoring vs two-tower, CV, 641 patients | 0.865 / 0.860 | 0.936 / 0.943 | 0.500 / 0.520 | 0.741 / 0.733 |
+| Uniform soup vs own, WLE model, 104 external patients | 0.853 / 0.897 | 0.949 / 0.962 | 0.531 / 0.492 | 0.765 / 0.853 |
+| Uniform soup vs own, EUS model, 104 external patients | 0.754 / 0.789 | 0.839 / 0.892 | 0.457 / 0.502 | 0.773 / 0.782 |
+| Uniform soup vs own, two-tower, 104 external patients | 0.847 / 0.879 | 0.964 / 0.956 | 0.555 / 0.471 | 0.778 / 0.853 |
+| EMA vs none, WLE model, CV, 641 patients | 0.850 / 0.854 | 0.937 / 0.927 | 0.524 / 0.563 | 0.700 / 0.706 |
+| EMA vs none, two-tower, CV, 641 patients | 0.864 / 0.860 | 0.940 / 0.943 | 0.512 / 0.520 | 0.716 / 0.733 |
+| EMA vs none, EUS model, CV, 421 patients with EUS | 0.775 / 0.760 | 0.837 / 0.844 | 0.459 / 0.488 | 0.695 / 0.644 |
+
+Rectal column: 522 rectal patients in the CV (361 with EUS for the EUS model), 85 in the external set.
+
+- **Anchoring does not help.** No contrast survives Holm. The smallest Holm p, 0.056, is a loss: binary AUROC −0.009 for WLE-only anchoring. The select split moved a tower in 21 of 30 folds (both tasks, all seeds), and the binary AUROC point estimates fall (−0.007 overall, −0.023 rectal, Holm 0.29 and 0.16), so the select split's gains do not carry to the test fold. On subtype, anchoring stays below the probability average (0.500 vs 0.551, Holm 0.13). Whatever makes the late average better on subtype is not recovered by moving the trained towers' weights.
+- **Backbone soups lose to ensembling on binary.** Binary: the WLE soup is worse than the WLE ensemble (−0.044 [−0.095, −0.006], Holm 0.040; rectal −0.088, Holm 0.044), and the others are lower but not significantly. Subtype: the WLE and two-tower soups rise (+0.039, +0.084) and the EUS soup falls (−0.045), all Holm 0.81. Model Stock's balanced accuracy is below the ensemble in 5 of 6 task × model contrasts, significantly in 3 (Holm 0.006), and its binary AUROC drops in all three models (Holm ≤ 0.040). A likely reason: pulling the backbone toward the pretrained weights breaks its match with the head that was trained on it.
+- **EMA selection changes no balanced accuracy** on all patients (EUS patients for the EUS model): the smallest Holm p is 0.20. In the rectum the EUS model moves both ways: binary +0.051 (p 0.10), subtype −0.074 (p 0.067). Its one significant effect is a loss: the EMA WLE model calls no NET G2 (0/44 vs 7/44, Holm 0.006; rectal Holm 0.004), and the EUS model drops from 5/26 to 1/26 (p 0.12).
+- **Implication:** none of the three edits improves on the reported models, and they stay out of the final recipe. The paper can state that weight-space averaging and interpolation were tried and do not replace output-space ensembling. Lead 1 (the GutCore-GC task vector) has not been run.
+
 ---
 
 ## 6. Does the model look at the lesion? (explainability and causal checks)
@@ -712,6 +738,7 @@ Caveats:
 | The result needs ground-truth lesion boxes | Nested full-frame two-tower matches crops on binary (0.811 vs 0.797) | **refuted for binary**; crops still help subtype and the rectum |
 | No centre shortcut in the DINOv3 embedding | Centre 5-NN bal 0.52 | moderate (Center-1 dominates) |
 | Attention pooling over frames is needed | Mean pooling matches it in the WLE, EUS and two-tower models on both tasks: full-population differences ≤ 0.014 balanced accuracy, smallest Holm p 0.064 (§5.11) | **not supported**: no detectable effect; CIs about ±0.02 to ±0.035 binary, ±0.05 to ±0.08 subtype |
+| Editing the fine-tuned weights improves the models | Anchoring the two-tower's towers toward their single-modality weights: no contrast survives Holm. Seed backbone soups at Centres 2–6: below the 3-seed ensemble on binary (WLE −0.044, Holm 0.040), Model Stock worse still. EMA selection: no balanced-accuracy change, NET G2 recall of the WLE model 7/44 → 0/44 (Holm 0.006) (§5.12) | **not supported**: output-space ensembling stays the better use of several models |
 | The pipeline runs on another dataset | LIMUC QWK 0.847, remission bal 0.923 | weak: retrained on a different disease with one modality, so not external validation and no test of fusion |
 
 ---
