@@ -152,6 +152,96 @@ def openus_encoder(path, source):
     return Encoder(model)
 
 
+def sonobase_encoder():
+    """SonoBase's image encoder (TriBranch Hiera-B + 2 ConvNeXt, SAM2 FPN neck; arXiv 2609.19230, CC BY-NC 4.0) as
+    a frozen EUS tower: the 256-d top FPN level ("vision_features", 64x64 at 1024 px), averaged over space
+    (round-6 literature lead 5, Claude 2026-12-09). Built by 99 from the released checkpoint."""
+    sam = importlib.import_module("experiments.src.99_sonobase_masks").build_model()
+
+    class Encoder(nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+
+        def forward(self, pixels):
+            # one 1024-px image at a time: 5 at once peaks at 7.9 GiB on the laptop's 8 GB GPU
+            return torch.cat([self.model.image_encoder(x)["vision_features"].float().mean(dim=(2, 3))
+                              for x in pixels.split(1)])
+
+    return Encoder(sam.cpu())
+
+
+class _FromImagenet(nn.Module):
+    """Undo extract()'s ImageNet normalisation, so an encoder gets frames in [0, 1] (Claude, 2026-12-09)."""
+
+    def __init__(self):
+        super().__init__()
+        mean, std = e60.e59.IMAGENET
+        self.register_buffer("mean", torch.tensor(mean)[None, :, None, None])
+        self.register_buffer("std", torch.tensor(std)[None, :, None, None])
+
+    def unit(self, pixels):
+        return (pixels.float() * self.std + self.mean).clamp(0, 1)
+
+
+def echocare_encoder(path):
+    """EchoCare (CAIR-HKISI/EchoCare; MONAI SwinTransformer-v2, feature 128, patch 2, window 8, depths 2-2-18-2,
+    self-supervised on ultrasound) as a frozen EUS tower: RGB 256 px in [0, 1] with no mean/std (its training
+    transform), the deepest stage (2048 x 8 x 8, layer-normalised by MONAI's ``proj_out``) averaged over space.
+    The released ``model.safetensors`` is a torch state dict; loaded strict after dropping ``mask_token``, as in
+    the authors' README (round-6 literature lead 5, Claude 2026-12-09)."""
+    from monai.networks.nets.swin_unetr import SwinTransformer
+    encoder = SwinTransformer(in_chans=3, embed_dim=128, window_size=[8, 8], patch_size=[2, 2], depths=[2, 2, 18, 2],
+                              num_heads=[4, 8, 16, 32], mlp_ratio=4.0, qkv_bias=True, use_checkpoint=False,
+                              spatial_dims=2, use_v2=True)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    state.pop("mask_token", None)
+    encoder.load_state_dict(state, strict=True)
+    print(f"EchoCare loaded: {len(state)} tensors, strict", flush=True)
+
+    class Encoder(_FromImagenet):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+
+        def forward(self, pixels):
+            return self.model(self.unit(pixels), normalize=True)[-1].float().mean(dim=(2, 3))
+
+    return Encoder(encoder)
+
+
+def tusa_encoder(path):
+    """TUSA (Grutman et al., arXiv 2602.01444; talg2324/tusa, GPL-3.0 weights, original ``unet.pt`` via the
+    zeahub/ultrapips-tusa mirror) as a frozen EUS tower: MONAI SwinUNETR-v2 (feature 36, depths 2-3-4-5) on
+    grayscale 128 px normalised to [-1, 1] (TUSA's own transform); the frame descriptor is TUSA's 256-d latent
+    (deepest swinViT stage -> Linear-BN-ReLU-Linear). Only the encoder and latent head are built; the decoder keys
+    are checked and dropped (round-6 literature lead 5, Claude 2026-12-09)."""
+    from monai.networks.nets.swin_unetr import SwinUNETR
+    unet = SwinUNETR(in_channels=1, out_channels=5, spatial_dims=2, depths=(2, 3, 4, 5), num_heads=(3, 6, 12, 24),
+                     feature_size=36, use_v2=True)
+    latent = nn.Sequential(nn.Linear(9216, 256), nn.BatchNorm1d(256), nn.ReLU(), nn.Linear(256, 256))
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    enc = {k.removeprefix("swinViT."): v for k, v in state.items() if k.startswith("swinViT.")}
+    lat = {k.removeprefix("latent."): v for k, v in state.items() if k.startswith("latent.")}
+    unet.swinViT.load_state_dict(enc, strict=True)
+    latent.load_state_dict(lat, strict=True)
+    rest = sorted({k.split(".")[0] for k in state if not k.startswith(("swinViT.", "latent."))})
+    print(f"TUSA loaded: swinViT {len(enc)} + latent {len(lat)} tensors strict; unused decoder groups {rest}", flush=True)
+
+    class Encoder(_FromImagenet):
+        def __init__(self, vit, head):
+            super().__init__()
+            self.vit, self.head = vit, head
+
+        def forward(self, pixels):
+            rgb = self.unit(pixels)
+            gray = (0.299 * rgb[:, 0:1] + 0.587 * rgb[:, 1:2] + 0.114 * rgb[:, 2:3] - 0.5) / 0.5
+            deepest = self.vit(gray, True)[-1]
+            return self.head(deepest.float().flatten(1))
+
+    return Encoder(unet.swinViT, latent)
+
+
 def cache_path(name):
     return CACHE / f"{name}__gutcore_wle__lesioncrop__v4.npz"
 
@@ -165,6 +255,15 @@ def extract(name, weights, device, workers, source, smoke):
         # Resize position embeddings for the benchmark's compute budget.
         img_size, batch = 512, 2
         tower = ultrasam_encoder(weights, img_size)
+    elif name == "sonobase":
+        img_size, batch = 1024, 1           # SonoBase's native input size; ImageNet normalisation (SAM2Transforms)
+        tower = sonobase_encoder()
+    elif name == "echocare":
+        img_size, batch = 256, 2            # EchoCare's pretraining size
+        tower = echocare_encoder(weights)
+    elif name == "tusa":
+        img_size, batch = 128, 12           # TUSA's input size
+        tower = tusa_encoder(weights)
     elif name == "openus":
         img_size, batch = 224, 2
         tower = openus_encoder(weights, source)
@@ -262,7 +361,8 @@ def report(names, out=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=("extract", "train", "report"))
-    parser.add_argument("--models", nargs="+", choices=("ultrasam", "openus", "ultrafedfm", "urfm", "urfm_l"),
+    parser.add_argument("--models", nargs="+", choices=("ultrasam", "openus", "ultrafedfm", "urfm", "urfm_l", "sonobase",
+                                                       "echocare", "tusa"),
                         required=True)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--source", type=Path, default=CACHE / "OpenUS-src")

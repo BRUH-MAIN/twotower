@@ -1,0 +1,1 @@
+[{"fold": 0, "bal": 0.4796969696969696, "epoch": 40, "epochs_run": 60}, {"fold": 1, "bal": 0.4082683982683982, "epoch": 32, "epochs_run": 52}, {"fold": 2, "bal": 0.48258658008658006, "epoch": 30, "epochs_run": 50}, {"fold": 3, "bal": 0.3537878787878788, "epoch": 3, "epochs_run": 23}, {"fold": 4, "bal": 0.4181277056277056, "epoch": 11, "epochs_run": 31}]

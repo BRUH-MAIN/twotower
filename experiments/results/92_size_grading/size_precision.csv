@@ -1,0 +1,8 @@
+group,n,median_cm,share_whole_tenths,share_finer_than_tenths,share_multiple_of_half,distinct_values
+all,639,0.6,0.90454,0.09546,0.27387,71
+Center-1,535,0.6,0.88785,0.11215,0.24112,71
+Center-2,25,0.8,0.96,0.04,0.36,11
+Center-3,68,0.8,1.0,0.0,0.48529,14
+Center-4,4,0.8,1.0,0.0,0.25,3
+Center-5,4,0.55,1.0,0.0,0.25,3
+Center-6,3,1.0,1.0,0.0,0.66667,3

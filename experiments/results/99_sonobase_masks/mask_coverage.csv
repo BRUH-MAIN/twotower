@@ -1,0 +1,5 @@
+source,mask_ok_share
+gt,1.0
+pred_s42,1.0
+pred_s123,1.0
+pred_s7,1.0

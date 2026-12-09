@@ -1,0 +1,5 @@
+source,mean_score,median_mask_over_box,median_share_of_box_covered,median_share_of_mask_outside_box
+gt,0.814,0.69832,0.67983,0.0198
+pred_s42,0.81539,0.6968,0.68085,0.02042
+pred_s123,0.81534,0.69844,0.68423,0.0207
+pred_s7,0.81668,0.69663,0.68014,0.01992

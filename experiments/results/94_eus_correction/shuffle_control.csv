@@ -1,0 +1,7 @@
+task,seed,n_test_eus,lambdas,mean_logloss_true,mean_logloss_shuffled,shuffled_minus_true,share_shuffles_worse
+binary,42,421,0.1 inf 0.1 0.1 10.0,0.35907,0.37057,0.01151,0.95
+binary,123,421,0.001 1.0 1.0 0.001 inf,0.38238,0.40823,0.02585,1.0
+binary,7,421,inf 10.0 10.0 inf inf,0.39117,0.39107,-0.0001,0.3
+subtype,42,421,inf 0.1 0.01 1.0 0.1,1.35924,1.33362,-0.02563,0.1
+subtype,123,421,1.0 10.0 inf inf inf,1.13762,1.13908,0.00146,0.9
+subtype,7,421,0.1 inf 0.01 0.1 0.001,1.47177,1.49727,0.0255,0.65

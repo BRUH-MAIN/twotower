@@ -1,0 +1,5 @@
+input,site_auroc
+crop,0.98709
+crop_greyworld,0.98344
+background,0.99824
+full,0.99988

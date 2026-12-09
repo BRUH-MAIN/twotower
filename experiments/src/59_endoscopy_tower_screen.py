@@ -118,6 +118,118 @@ def build_hkv_dinov2_l(path: Path) -> torch.nn.Module:
     return model
 
 
+def build_endovlm(path: Path) -> torch.nn.Module:
+    """EndoVLM ViT-B/16 vision tower (Scatteredrain/EndoVLM, MICCAI 2026, arXiv 2608.04472; DINOv3 licence): a
+    DINOv3 ViT-B/16 with 4 storage tokens, trained on 348K endoscopy exams with reports. The checkpoint's
+    ``encoder.`` keys (qkv bias with DINOv3's k-bias mask) go through timm's DINOv3 conversion into timm's DINOv3
+    ViT-B (``_qkvb``); the frame descriptor is timm's pooled output, the mean of the patch tokens after the final
+    norm. Round-6 literature lead 5 (Claude, 2026-12-09)."""
+    import timm
+    from timm.models.eva import checkpoint_filter_fn
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    state = state.get("model", state)
+    enc = {k[len("encoder."):]: v.float() for k, v in state.items() if k.startswith("encoder.")}
+    arch = "vit_base_patch16_dinov3_qkvb" if any(k.endswith("qkv.bias") for k in enc) else "vit_base_patch16_dinov3"
+    model = timm.create_model(arch, pretrained=False, num_classes=0, img_size=224)
+    msg = model.load_state_dict(checkpoint_filter_fn(enc, model), strict=False)
+    print(f"EndoVLM load ({arch}): {len(enc)} encoder tensors, {len(msg.missing_keys)} missing, "
+          f"{len(msg.unexpected_keys)} unexpected", flush=True)
+    if msg.missing_keys or msg.unexpected_keys:
+        raise SystemExit(f"EndoVLM checkpoint mismatch: missing {msg.missing_keys[:8]}, "
+                         f"unexpected {msg.unexpected_keys[:8]}")
+    return model
+
+
+def build_fedfound(path: Path) -> torch.nn.Module:
+    """FedFound centralised MAE ViT-B/16 (machine-intelligence-lab-wvu/FedFound ``ub_central.pth``, npj Digit Med
+    2026, arXiv 2505.24108; CC BY-NC 4.0; HyperKvasir + Kvasir-Capsule). MAE encoder keys load into timm's
+    ViT-B/16 at 256 px; the frame descriptor is the mean of the patch tokens after the final norm (MAE's linear-probe
+    readout). Round-6 literature lead 5 (Claude, 2026-12-09)."""
+    import timm
+
+    class Inert:  # stands in for the pickled training args / pandas tables: built from nothing, runs no code
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __setstate__(self, state):
+            pass
+
+    def inert(*args, **kwargs):
+        return Inert()
+
+    # The checkpoint also pickles MAE's argparse args (with a pandas DataFrame) and optimizer state. torch's
+    # weights_only loader stays on; each non-tensor global it names is mapped to an inert stand-in.
+    others = torch.serialization.get_unsafe_globals_in_checkpoint(str(path))
+    stubs = [(Inert if n.rsplit(".", 1)[1][0].isupper() or n.endswith(("ndarray", "dtype", "slice")) else inert, n)
+             for n in others]
+    with torch.serialization.safe_globals(stubs):
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    state = state.get("model", state)
+    state = {k.removeprefix("module."): v.float() for k, v in state.items()
+             if not k.removeprefix("module.").startswith(("decoder", "mask_token"))}
+    # 257 positions in the checkpoint = CLS + 16x16 patches: FedFound was trained at 256 px
+    model = timm.create_model("vit_base_patch16_224", pretrained=False, num_classes=0, global_pool="avg",
+                              fc_norm=False, img_size=256)
+    msg = model.load_state_dict(state, strict=False)
+    print(f"FedFound load: {len(state)} tensors, {len(msg.missing_keys)} missing, {len(msg.unexpected_keys)} "
+          f"unexpected", flush=True)
+    if msg.missing_keys:
+        raise SystemExit(f"FedFound checkpoint mismatch: missing {msg.missing_keys[:8]}")
+    return model
+
+
+def build_parolari(path: Path) -> torch.nn.Module:
+    """Parolari et al. REAL-Colon frame encoder (lparolari/ntssl, MICCAI 2026, arXiv 2605.12320): the ResNet-50
+    single-frame encoder of the noise-aware temporal contrastive model trained on 27 REAL-Colon videos. Only the
+    frame backbone is kept (keys ending in ``backbone.*``; the tracklet transformer needs clips); the frame
+    descriptor is the 2048-D global-average-pooled feature. Its own normalisation (mean 0.45, std 0.225 on every
+    channel) is set in the TOWERS entry. Round-6 literature lead 5 (Claude, 2026-12-09)."""
+    import torchvision
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    state = state.get("state_dict", state)
+    backbone = {k.rsplit("backbone.", 1)[1]: v.float() for k, v in state.items() if "backbone." in k}
+    model = torchvision.models.resnet50(weights=None)
+    model.fc = torch.nn.Identity()
+    msg = model.load_state_dict(backbone, strict=False)
+    print(f"Parolari load: {len(backbone)} backbone tensors, {len(msg.missing_keys)} missing, "
+          f"{len(msg.unexpected_keys)} unexpected", flush=True)
+    if msg.missing_keys or msg.unexpected_keys:
+        raise SystemExit(f"Parolari checkpoint mismatch: missing {msg.missing_keys[:8]}, "
+                         f"unexpected {msg.unexpected_keys[:8]}")
+    return model
+
+
+class JepaPool(torch.nn.Module):
+    """A JEPA encoder as a frame tower: the mean of its last layer's patch tokens (JEPA encoders have no CLS token;
+    I-JEPA's own linear probes average-pool). A V-JEPA 2 video encoder sees each frame as a still two-frame clip
+    (its tubelet is 2 frames)."""
+
+    def __init__(self, model: torch.nn.Module, video: bool):
+        super().__init__()
+        self.model, self.video = model, video
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.video:
+            out = self.model(pixel_values_videos=x.unsqueeze(1).expand(-1, 2, -1, -1, -1), skip_predictor=True)
+        else:
+            out = self.model(pixel_values=x)
+        return out.last_hidden_state.mean(1)
+
+
+def build_jepa(repo: str, video: bool):
+    """Natural-image JEPA encoders from the Hugging Face Hub (JEPA exploration, Claude, 2026-12-08):
+    I-JEPA ViT-H/14 on ImageNet-1k (CC BY-NC 4.0) and V-JEPA 2 ViT-L/16 on 1M+ hours of video (MIT)."""
+    def build(_path) -> torch.nn.Module:
+        if video:
+            from transformers import VJEPA2Model
+            model = VJEPA2Model.from_pretrained(repo)
+        else:
+            from transformers import IJepaModel
+            model = IJepaModel.from_pretrained(repo)
+        return JepaPool(model, video)
+    return build
+
+
 TOWERS = {
     "gutcore": {"name": "gutcore_vitl14", "img": 336, "env": "CADSEL_GUTCORE_WEIGHTS", "build": build_gutcore,
                 "norm": ((0.570873, 0.328645, 0.251895), (0.273905, 0.198141, 0.171382))},
@@ -134,6 +246,21 @@ TOWERS = {
 # GutCore at 34's 224 px (RoPE, so any multiple of the patch size works): can the
 # two-tower model, whose USFM EUS tower is fixed at 224, fine-tune it at 224?
 TOWERS["gutcore_224"] = {**TOWERS["gutcore"], "name": "gutcore_vitl14_224", "img": 224}
+# JEPA exploration (Claude, 2026-12-08): natural-image JEPA encoders at their training resolutions, ImageNet
+# normalisation (their processors' statistics). Compare with --baseline gutcore_224 and --baseline dinov2_l.
+TOWERS["ijepa_h"] = {"name": "ijepa_vith14", "img": 224, "env": None, "norm": IMAGENET,
+                     "build": build_jepa("facebook/ijepa_vith14_1k", video=False)}
+TOWERS["vjepa2_l"] = {"name": "vjepa2_vitl16", "img": 256, "env": None, "norm": IMAGENET,
+                      "build": build_jepa("facebook/vjepa2-vitl-fpc64-256", video=True)}
+
+# Round-6 literature lead 5 (Claude, 2026-12-09): public endoscopy encoders. Weights from
+# logs/lit-leads-2026-12-09/fetch.sh into external_data/weights/; set the env variables to the files.
+TOWERS["endovlm_b"] = {"name": "endovlm_vitb16", "img": 224, "env": "CADSEL_ENDOVLM_WEIGHTS", "norm": IMAGENET,
+                       "build": build_endovlm}
+TOWERS["fedfound_mae"] = {"name": "fedfound_mae_vitb16", "img": 256, "env": "CADSEL_FEDFOUND_WEIGHTS",
+                          "norm": IMAGENET, "build": build_fedfound}
+TOWERS["parolari_r50"] = {"name": "parolari_realcolon_r50", "img": 232, "env": "CADSEL_PAROLARI_WEIGHTS",
+                           "norm": ((0.45, 0.45, 0.45), (0.225, 0.225, 0.225)), "build": build_parolari}
 
 
 def cache_path(tower: str) -> Path:
