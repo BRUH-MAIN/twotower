@@ -46,6 +46,7 @@ import importlib
 from collections import defaultdict
 
 import numpy as np
+import openpyxl
 import torch
 from scipy.special import softmax
 from scipy.stats import fisher_exact
@@ -162,10 +163,23 @@ def fit(device):
 
 
 # ------------------------------------------------------------------------------------------ A1 describe
+def metadata_centres():
+    """patient_key -> centre from metadata.xlsx's "center" column. The manifest's Sample.center comes from the image
+    path, which is "Full" for every patient on a copy whose images sit in Images/Full (the cluster's); on the
+    laptop's Images/Center-k copy the two agree for all 641 patients (checked 2026-12-17)."""
+    rows = list(openpyxl.load_workbook(e49.METADATA_XLSX, read_only=True).active.iter_rows(values_only=True))
+    header = [str(h).strip().lower() for h in rows[0]]
+    col = {k: next(i for i, h in enumerate(header) if h.startswith(k)) for k in ("center", "category", "name")}
+    return {f"{r[col['category']]}/{r[col['name']]}": str(r[col["center"]]).strip() for r in rows[1:]
+            if r[0] is not None}
+
+
 def describe(meta):
     spec = screen.get_spec("cadsel")
     samples = spec.manifest()
-    centre = {s.patient_key: s.center for s in samples}
+    centre = metadata_centres()
+    assert all(s.patient_key in centre for s in samples), "a patient is missing from metadata.xlsx"
+    assert sum(c == CENTRE for c in centre.values()) == 537, "Center-1 should have 537 patients"
     binary = {s.patient_key: spec.label_of(s.subtype, "binary") for s in samples}
     subtype = {s.patient_key: spec.label_of(s.subtype, "subtype") for s in samples}
     keys = sorted(k for k in meta if np.isfinite(meta[k]["size"]))
