@@ -1,0 +1,9 @@
+condition,reference,population,auroc_115,auroc_104,auroc_diff,logloss_115,logloss_104,logloss_diff,bal_115,bal_104,bal_diff,auroc_within_tol
+tabicl__raw,104 tabicl__img_clin,all,0.96009,0.95938,0.00071,0.21253,0.21313,-0.0006,0.89908,0.89908,0.0,True
+tabicl__raw,104 tabicl__img_clin,rectum,0.89314,0.8912,0.00194,0.25205,0.25275,-0.0007,0.75554,0.75554,-0.0,True
+ridge__raw,104 ridge__img_clin,all,0.9211,0.9211,0.0,0.28012,0.28012,0.0,0.84693,0.84693,-0.0,True
+ridge__raw,104 ridge__img_clin,rectum,0.79104,0.79104,0.0,0.32387,0.32387,0.0,0.66403,0.66403,0.0,True
+tabicl__nosize,104 tabicl__img_clin_nosize,all,0.92282,0.92266,0.00016,0.26134,0.2614,-6e-05,0.85998,0.85998,-0.0,True
+tabicl__nosize,104 tabicl__img_clin_nosize,rectum,0.79091,0.79049,0.00042,0.31159,0.31166,-7e-05,0.63715,0.63715,-0.0,True
+ridge__nosize,104 ridge__img_clin_nosize,all,0.92168,0.92168,0.0,0.27905,0.27905,-0.0,0.84864,0.84864,-0.0,True
+ridge__nosize,104 ridge__img_clin_nosize,rectum,0.79263,0.79263,-0.0,0.32284,0.32284,-0.0,0.66108,0.66108,0.0,True

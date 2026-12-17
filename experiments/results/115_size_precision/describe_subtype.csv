@@ -1,0 +1,16 @@
+group,subtype,n,n_fine,share_fine
+all,NET_G1,410,15,0.03659
+all,NET_G2,44,1,0.02273
+all,Leiomyoma,24,1,0.04167
+all,Lipoma,96,10,0.10417
+all,NonNeoplasm,65,34,0.52308
+rectum,NET_G1,409,15,0.03667
+rectum,NET_G2,44,1,0.02273
+rectum,Leiomyoma,11,1,0.09091
+rectum,Lipoma,19,6,0.31579
+rectum,NonNeoplasm,38,20,0.52632
+rectum_Center-1,NET_G1,335,14,0.04179
+rectum_Center-1,NET_G2,41,1,0.02439
+rectum_Center-1,Leiomyoma,9,1,0.11111
+rectum_Center-1,Lipoma,16,6,0.375
+rectum_Center-1,NonNeoplasm,35,20,0.57143

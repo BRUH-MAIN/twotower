@@ -1,0 +1,10 @@
+group,cls,n,n_fine,share_fine,odds_ratio,p
+all,NET,454,16,0.03524,,
+all,non-NET,185,45,0.24324,,
+all,fisher_NET_vs_nonNET,639,61,0.09546,0.11365,0.0
+rectum,NET,453,16,0.03532,,
+rectum,non-NET,68,27,0.39706,,
+rectum,fisher_NET_vs_nonNET,521,43,0.08253,0.0556,0.0
+rectum_Center-1,NET,376,15,0.03989,,
+rectum_Center-1,non-NET,60,27,0.45,,
+rectum_Center-1,fisher_NET_vs_nonNET,436,42,0.09633,0.05078,0.0

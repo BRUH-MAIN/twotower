@@ -1,0 +1,2 @@
+population,n,n_net,score,auroc,auroc_lo,auroc_hi,bal,bal_lo,bal_hi,sens_net,spec_net
+rectum,521,453,not fine -> NET,0.68087,0.62425,0.74007,0.68087,0.62425,0.74007,0.96468,0.39706
