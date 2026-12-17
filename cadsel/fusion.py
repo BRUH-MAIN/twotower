@@ -36,7 +36,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Mapping, Sequence
+from typing import Literal, Mapping, NamedTuple, Sequence
 
 import numpy as np
 import torch
@@ -372,6 +372,48 @@ class SymmetricCrossAttentionFusion(nn.Module):
         return out
 
 
+class PairLogits(NamedTuple):
+    """``FusionHead(pair_views=True)``'s training output: one logit vector per (first-stream frame,
+    second-stream frame) pair. ``logits`` (B, Ta, Tb, C); ``valid`` (B, Ta, Tb) bool, the pairs of real
+    frames (an absent or dropped stream contributes its one null slot, index 0); ``avail`` (B, 2), each
+    stream's availability after modality dropout."""
+
+    logits: torch.Tensor
+    valid: torch.Tensor
+    avail: torch.Tensor
+
+
+def pair_log_mean_probs(logits: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    """(B, Ta, Tb, C) pair logits -> (B, C) log of the mean softmax over each patient's valid pairs, so that
+    ``softmax`` of the result is that mean exactly (computed with logsumexp, so it stays finite)."""
+    logp = F.log_softmax(logits.float(), dim=-1).masked_fill(~valid.unsqueeze(-1), float("-inf"))
+    n = valid.flatten(1).sum(1).clamp(min=1).to(logp.dtype)
+    return torch.logsumexp(logp.flatten(1, 2), dim=1) - n.log().unsqueeze(1)
+
+
+def pair_views_loss(out: PairLogits, labels: torch.Tensor, weight: torch.Tensor | None = None,
+                    keep: torch.Tensor | None = None) -> torch.Tensor:
+    """Cross-entropy averaged over each patient's valid pairs first, then the class-weighted mean over patients,
+    the way ``F.cross_entropy(weight=...)`` weights patients: each patient's pairs carry total weight
+    ``w_y / sum(w)`` whatever their number. (Counting pairs as examples would give a patient with EUS 4 times the
+    weight of a WLE-only one, and EUS availability is linked to the label.) ``keep`` (B, Ta, Tb) bool restricts
+    the pairs further (experiment 114's one-to-one matching)."""
+    B, Ta, Tb, C = out.logits.shape
+    valid = out.valid if keep is None else out.valid & keep
+    target = labels[:, None, None].expand(B, Ta, Tb).reshape(-1)
+    ce = F.cross_entropy(out.logits.float().reshape(-1, C), target, reduction="none").reshape(B, Ta, Tb)
+    return patient_mean_loss(ce, valid, labels, weight)
+
+
+def patient_mean_loss(ce: torch.Tensor, valid: torch.Tensor, labels: torch.Tensor,
+                      weight: torch.Tensor | None = None) -> torch.Tensor:
+    """(B, ...) per-view losses -> the mean over each patient's valid views, then the class-weighted mean over
+    patients (``sum_b w_{y_b} l_b / sum_b w_{y_b}``)."""
+    per_patient = ce.masked_fill(~valid, 0.0).flatten(1).sum(1) / valid.flatten(1).sum(1).clamp(min=1)
+    w = torch.ones_like(per_patient) if weight is None else weight[labels].to(per_patient.dtype)
+    return (w * per_patient).sum() / w.sum()
+
+
 class FusionHead(nn.Module):
     """Two-stream patient-level classifier.
 
@@ -396,6 +438,16 @@ class FusionHead(nn.Module):
 
     ``pool`` is each stream's pooling over its frames: ``"attention"`` (the
     default) or ``"mean"`` (see ``AttentionPool``).
+
+    ``pair_views`` (experiment 114, gated fusion of two streams only) skips the
+    pooling: every frame is encoded on its own, and every valid (frame of stream
+    1, frame of stream 2) pair is fused and classified. A stream that is absent,
+    or dropped by modality dropout (still drawn once per patient), is one zero
+    null slot, so a WLE-only patient has one view per WLE frame. Training
+    returns ``PairLogits`` (loss: ``pair_views_loss``); evaluation returns the
+    log of the mean softmax over the valid pairs, so ``softmax``/``argmax``
+    downstream need no change. The attention pools are still built, unused, so
+    initialisation and checkpoint keys match the pooled model of the same seed.
     """
 
     def __init__(
@@ -412,12 +464,18 @@ class FusionHead(nn.Module):
         align_dim: int = 0,
         film: bool = False,
         pool: str = "attention",
+        pair_views: bool = False,
     ) -> None:
         super().__init__()
         if len(modalities) not in (1, 2):
             raise ValueError(f"FusionHead takes one or two modalities, got {list(modalities)}")
         if pool != "attention" and fusion == "xattn":
             raise ValueError("fusion 'xattn' pools its attended tokens with attention; it takes no pool option")
+        if pair_views and (len(modalities) != 2 or fusion != "gated" or pool != "attention" or film
+                           or aux_heads or align_dim):
+            raise ValueError("pair_views needs two modalities, fusion 'gated' and the default pools, and takes no "
+                             "FiLM, auxiliary heads or alignment")
+        self.pair_views = pair_views
         self.modalities = list(modalities)
         self.modality_dropout = modality_dropout
         dims = {m: in_dim[m] if isinstance(in_dim, Mapping) else in_dim for m in self.modalities}
@@ -489,6 +547,10 @@ class FusionHead(nn.Module):
         has_both = (avail[self.modalities[0]] * avail[self.modalities[1]]) > 0.5
         if self.training and self.modality_dropout > 0:
             avail = self._drop_streams(avail)
+        if self.pair_views:
+            if return_aux or return_embed:
+                raise ValueError("pair_views returns pair logits only")
+            return self._pair_forward(batch, avail)
         full = {}
         if self.xattn is not None:
             masks = {m: batch[f"{m}_mask"] for m in self.modalities}
@@ -522,6 +584,30 @@ class FusionHead(nn.Module):
             return logits
         aux = {m: self.aux[m](pooled[m].detach() if self.aux_detach else pooled[m]) for m in self.modalities}
         return logits, aux, avail
+
+    def _pair_forward(self, batch: dict, avail: dict):
+        """Every (stream-1 frame, stream-2 frame) pair through the gated fusion and the classifier."""
+        slots = []
+        for m in self.modalities:
+            present = avail[m] > 0.5                                       # (B,), after modality dropout
+            real = (batch[f"{m}_mask"] > 0.5) & present.unsqueeze(1)        # (B, T)
+            null = torch.zeros_like(real)
+            null[:, 0] = ~present                                           # absent or dropped: one null slot
+            # each frame encoded on its own; the null slot and padding are zero, as a pooled absent stream is
+            enc = self.encoders[m](batch[m])
+            enc = enc * real.unsqueeze(-1).to(enc.dtype)
+            slots.append((enc, real | null))
+        (a, valid_a), (b, valid_b) = slots
+        B, Ta, Tb, H = a.shape[0], a.shape[1], b.shape[1], a.shape[2]
+        flags = torch.stack([avail[m] for m in self.modalities], dim=1)    # (B, 2)
+        fused = self.fuse(a.unsqueeze(2).expand(B, Ta, Tb, H).reshape(-1, H),
+                          b.unsqueeze(1).expand(B, Ta, Tb, H).reshape(-1, H),
+                          flags[:, None, None, :].expand(B, Ta, Tb, 2).reshape(-1, 2))
+        logits = self.classifier(fused).reshape(B, Ta, Tb, -1)
+        valid = valid_a.unsqueeze(2) & valid_b.unsqueeze(1)
+        if self.training:
+            return PairLogits(logits, valid, flags)
+        return pair_log_mean_probs(logits, valid)
 
 
 # ---------------------------------------------------------------------------

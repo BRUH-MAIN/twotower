@@ -202,7 +202,8 @@ def score_run(run: dict, fold_inputs: list[dict], device: torch.device) -> dict:
                                     align_dim=ck.get("align_dim", 0),
                                     film=ck.get("film", False),
                                     hierarchical=ck.get("hierarchical", False),
-                                    pool=ck.get("pool", "attention")).to(device).eval()
+                                    pool=ck.get("pool", "attention"),
+                                    pair_views=ck.get("pair_views", False)).to(device).eval()
         model.load_checkpoint_state(ck["model_state_dict"])
         inp = fold_inputs[k]
         for images, masks in inp["batches"]:
@@ -529,7 +530,17 @@ def main() -> None:
     p.add_argument("--score-only", action="store_true",
                    help="write the oof/*.npz predictions and stop, leaving the tables and plots alone "
                         "(for a machine that holds only some of the runs, e.g. the cluster)")
+    p.add_argument("--results-dir", type=Path, default=None,
+                   help="read the runs from here instead of joint_fusion_runs (e.g. a retrain kept apart from a "
+                        "run of the same name)")
+    p.add_argument("--out-dir", type=Path, default=None,
+                   help="write oof/ (and any tables) here instead of 41's results folder")
     args = p.parse_args()
+    global RESULTS_DIR, OUT_DIR
+    if args.results_dir is not None:
+        RESULTS_DIR = args.results_dir
+    if args.out_dir is not None:
+        OUT_DIR = args.out_dir
 
     import matplotlib
     matplotlib.use("Agg")

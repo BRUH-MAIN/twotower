@@ -16,15 +16,25 @@ preserve by coupling them.
 
 Frame *selection* (which of a patient's raw frames get used) is deterministic
 per patient index, mirroring ``CadSelClassificationDataset.__getitem__``'s own
-``random.Random((seed * 1_000_003) ^ index)`` pattern -- what varies every
-epoch is each selected frame's actual augmentation, drawn from torchvision's
-global RNG inside ``self.transform`` exactly as it already does for the
-single-modality classifier. A modality with fewer than ``max_frames`` raw
-frames is sampled *with replacement* so every present modality still fills the
-full ``max_frames`` slots -- zero-padding is reserved for a genuinely absent
-modality (the 220 WLE-only patients' EUS side), not for ordinary frame
-scarcity, so EfficientNet-B0's BatchNorm layers see all-real, non-degenerate
-batches for every present-modality frame.
+``random.Random((seed * 1_000_003) ^ index)`` pattern -- in training as well as
+at evaluation, so by default a training patient sees the same frames every
+epoch and only each selected frame's augmentation varies, drawn from
+torchvision's global RNG inside ``self.transform`` exactly as it already does
+for the single-modality classifier. The draw is *with replacement* so every
+present modality fills the full ``max_frames`` slots -- zero-padding is
+reserved for a genuinely absent modality (the 220 WLE-only patients' EUS side),
+not for ordinary frame scarcity, so EfficientNet-B0's BatchNorm layers see
+all-real, non-degenerate batches for every present-modality frame.
+
+Training-only options of experiment 114 (Claude, 2026-12-17), both off by
+default and both drawing from torch's RNG (so DataLoader workers, persistent or
+not, each have their own stream): ``resample_frames`` redraws the frames on
+every access, distinct frames first (all of them when a patient has at most
+``max_frames``) and random repeats to fill the remaining slots;
+``geo_aug`` applies, after the lesion crop and before the standard transforms,
+a random rotation by 0/90/180/270 degrees to each WLE frame and a vertical flip
+with probability 0.5 to each EUS frame, drawn independently per frame.
+Evaluation datasets (``train=False``) ignore both.
 
 Optional, mutually-exclusive per-frame content transforms (applied before
 the standard augmentation pipeline): ``lesion_crop`` (always crop to the lesion
@@ -57,7 +67,9 @@ def _group_by_patient_modality(samples: Sequence[Sample]) -> dict[str, dict[str,
     by_patient: dict[str, dict[str, list[Sample]]] = defaultdict(lambda: defaultdict(list))
     for s in samples:
         by_patient[s.patient_key][s.modality].append(s)
-    return by_patient
+    # plain dicts: a lambda-factory defaultdict cannot be pickled into spawned DataLoader workers (Windows),
+    # which is why 34 needed --num-workers 0 there (Claude, 2026-12-17). Readers use .get(modality, []).
+    return {k: dict(v) for k, v in by_patient.items()}
 
 
 def _boxes_for(sample: Sample, W: int, H: int) -> list[tuple[int, int, int, int]]:
@@ -177,6 +189,22 @@ def _boxmap(im: "Image.Image", sample: Sample) -> "Image.Image":
 
 INPUT_VARIANTS = {"bg_patch": _bg_patch, "boxmap": _boxmap}
 
+_ROTATIONS = (Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_270)
+
+
+def _geo_wle(im: "Image.Image") -> "Image.Image":
+    """Rotation by a random multiple of 90 degrees (exact pixel transpose, no resampling)."""
+    k = int(torch.randint(4, ()))
+    return im if k == 0 else im.transpose(_ROTATIONS[k - 1])
+
+
+def _geo_eus(im: "Image.Image") -> "Image.Image":
+    """Vertical flip with probability 0.5."""
+    return im.transpose(Image.Transpose.FLIP_TOP_BOTTOM) if float(torch.rand(())) < 0.5 else im
+
+
+GEO_AUG = {"WLE": _geo_wle, "EUS": _geo_eus}   # experiment 114's --geo-aug, per CAD-SEL modality
+
 
 class JointPatientDataset(Dataset):
     """Returns ``(images, masks, label)`` for one patient.
@@ -204,6 +232,8 @@ class JointPatientDataset(Dataset):
         classes: Sequence[str] | None = None,
         label_of=None,
         offline_variants: dict[str, tuple[Path | bytes, ...]] | None = None,
+        resample_frames: bool = False,
+        geo_aug: bool = False,
     ) -> None:
         # modalities / classes / label_of default to CAD-SEL's; other datasets
         # pass their DatasetSpec's (cadsel.external_datasets)
@@ -226,6 +256,13 @@ class JointPatientDataset(Dataset):
             if not train or input_variant is not None or bg_remove_prob != 0:
                 raise ValueError("offline variants require training with original full frames or lesion crops")
             self.offline_factor += len(next(iter(offline_variants.values()), ()))
+        if (resample_frames or geo_aug) and offline_variants is not None:
+            raise ValueError("resample_frames / geo_aug are defined for online augmentation only")
+        if geo_aug and set(self.modalities) - set(GEO_AUG):
+            raise ValueError(f"geo_aug is defined for {sorted(GEO_AUG)} only, not {self.modalities}")
+        # training only: evaluation keeps the fixed draw and the plain resize
+        self.resample_frames = resample_frames and train
+        self.geo_aug = geo_aug and train
 
         by_patient = _group_by_patient_modality(samples)
         self.patient_keys = sorted(by_patient)
@@ -252,7 +289,14 @@ class JointPatientDataset(Dataset):
         mask = np.zeros(self.max_frames, dtype=np.float32)
         if not pool:
             return imgs, mask
-        chosen = [pool[rng.randrange(len(pool))] for _ in range(self.max_frames)]
+        if self.resample_frames:
+            # a fresh draw on every access: distinct frames, then random repeats if there are too few
+            order = torch.randperm(len(pool)).tolist()
+            if len(order) < self.max_frames:
+                order += torch.randint(len(pool), (self.max_frames - len(order),)).tolist()
+            chosen = [pool[i] for i in order[:self.max_frames]]
+        else:
+            chosen = [pool[rng.randrange(len(pool))] for _ in range(self.max_frames)]
         for i, s in enumerate(chosen):
             if version:
                 source = self.offline_variants[s.image][version - 1]
@@ -267,6 +311,8 @@ class JointPatientDataset(Dataset):
                     im = _lesion_crop(im, s)
                 elif self.train and self.bg_remove_prob > 0 and rng.random() < self.bg_remove_prob:
                     im = _bg_remove(im, s)
+                if self.geo_aug:
+                    im = GEO_AUG[modality](im)
                 imgs[i] = np.asarray(self.transform(im), dtype=np.uint8)
             mask[i] = 1.0
         return imgs, mask

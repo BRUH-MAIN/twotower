@@ -140,6 +140,12 @@ CONDITIONS["wle_model_ema"] = r"__lesioncrop__nested0\.2__ema0\.99__mod-WLE$"
 CONDITIONS["eus_model_ema"] = r"__lesioncrop__nested0\.2__ema0\.99__mod-EUS$"
 CONDITIONS["mixed_usfm_vitb16_ema"] = (
     r"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__ema0\.99__eus-usfm_vitb16__warmstart__keep1$")
+# frame views (experiment 114, Claude 2026-12-17): the warm-started GutCore + USFM two-tower with frames redrawn
+# every epoch (34 --resample-frames, tag __rsf), plus 90-degree WLE rotations / EUS vertical flips (--geo-aug,
+# __geo), or with every WLE x EUS frame pair fused instead of pooling (--pair-views, __p16)
+for _cond, _tags in (("rsf", "__rsf"), ("rsf_geo", "__rsf__geo"), ("rsf_p16", "__rsf__p16")):
+    CONDITIONS[f"mixed_usfm_vitb16_{_cond}"] = (
+        rf"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2{_tags}__eus-usfm_vitb16__warmstart__keep1$")
 # frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
 for _bb in ("usfm_vitb16",):
     CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"

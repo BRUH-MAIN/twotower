@@ -60,6 +60,19 @@ each stream's attention pooling over frames with a plain mean over its real
 frames (run tag ``__poolmean``). With ``--warm-start`` the towers then come from
 the ``__poolmean`` single-modality runs.
 
+Frame views (experiment 114, Claude 2026-12-17; all off by default, training only):
+``--resample-frames`` (tag ``__rsf``) redraws each training patient's frames on every
+access instead of the fixed per-patient draw (distinct frames, then repeats);
+``--geo-aug`` (tag ``__geo``) rotates WLE crops by a random multiple of 90 degrees and
+flips EUS crops vertically with p 0.5 (``cadsel.joint_fusion_data``); ``--pair-views``
+(tag ``__p16``) fuses and classifies every WLE x EUS frame pair instead of pooling
+each stream first, with the cross-entropy averaged over a patient's pairs before the
+class-weighted mean over patients, and the softmax averaged over pairs at evaluation
+(``cadsel.fusion.FusionHead``). With ``--warm-start`` these runs start from the plain
+single-modality runs. ``--warm-start-dir`` names where those are (default
+``--output-dir``); ``--warm-start-from MODALITY=hf://REPO/FOLDER`` reads one modality's
+run (``run.json``, ``fold<k>_best.pt``) from a Hugging Face folder into memory instead.
+
     python -m experiments.src.34_joint_fusion_train --task subtype --seed 42
     python -m experiments.src.34_joint_fusion_train --task binary --backbone resnet50 \\
         --freeze none --lesion-crop --epochs 100 --early-stop-patience 20 --inner-val-fraction 0.2
@@ -69,6 +82,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import math
 import sys
@@ -86,6 +100,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from cadsel.config import MODALITY_NAMES, PROJECT_ROOT
 from cadsel.data import patient_level_folds
 from cadsel.external_datasets import SPECS, get_spec, modality_views as ablation_views
+from cadsel.fusion import pair_views_loss
 from cadsel.joint_fusion_data import JointPatientDataset, joint_collate
 from cadsel.fusion_ops import FUSIONS
 from cadsel.joint_fusion_model import (TOWERS, JointTwoTowerModel, hierarchical_balanced_softmax_loss,
@@ -188,15 +203,60 @@ def modulate_gradients(model, coeff: dict, mods: list[str]) -> None:
             p.grad = p.grad * coeff[m] + torch.zeros_like(p.grad).normal_(0, p.grad.std().item() + 1e-8)
 
 
+HF_PREFIX = "hf://"
+
+
+def _hf_fs():
+    from huggingface_hub import HfFileSystem
+    return HfFileSystem()   # token from HF_TOKEN
+
+
+def single_run_json(args, modality: str, name: str) -> dict | None:
+    """The finished single-modality run ``name``'s JSON, from its Hugging Face folder (--warm-start-from) or
+    from --warm-start-dir; None if it is not there."""
+    if modality in args.warm_hf:
+        fs, path = _hf_fs(), f"{args.warm_hf[modality]}/run.json"
+        if not fs.exists(path):
+            return None
+        single = json.loads(fs.read_text(path, encoding="utf-8"))
+        if single.get("run_name") != name:
+            raise SystemExit(f"--warm-start-from {modality}: {HF_PREFIX}{path} holds {single.get('run_name')}, "
+                             f"expected {name}")
+        return single
+    path = args.warm_start_dir / f"{name}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def single_run_checkpoint(args, modality: str, fold_idx: int) -> tuple[dict, str]:
+    """(checkpoint, where it came from). A Hugging Face checkpoint is streamed into memory, never written to
+    disk; a dropped connection is retried."""
+    if modality in args.warm_hf:
+        path = f"{args.warm_hf[modality]}/fold{fold_idx}_best.pt"
+        for attempt in range(5):
+            try:
+                with _hf_fs().open(path, "rb", block_size=0) as fh:
+                    data = fh.read()
+                break
+            except OSError as exc:
+                if attempt == 4:
+                    raise SystemExit(f"--warm-start-from {modality}: reading {HF_PREFIX}{path} failed: {exc}")
+                print(f"    {HF_PREFIX}{path}: {exc}; retry {attempt + 1}", flush=True)
+                time.sleep(30)
+        return torch.load(io.BytesIO(data), map_location="cpu", weights_only=False), HF_PREFIX + path
+    path = args.warm_start_dir / args.single_runs[modality] / f"fold{fold_idx}_best.pt"
+    if not path.exists():
+        raise SystemExit(f"--warm-start: {path} missing")
+    return torch.load(path, map_location="cpu", weights_only=False), str(path)
+
+
 def warm_start(model, args, fold_idx: int) -> None:
     """Load each tower (backbone, attention pool, encoder) from the single-
     modality run of the same backbone, task, seed and fold. Those runs use
     the same outer and inner splits, so no select or test patient leaks in."""
     for m in args.mods:
-        path = args.output_dir / args.single_runs[m] / f"fold{fold_idx}_best.pt"
-        if not path.exists():
-            raise SystemExit(f"--warm-start: {path} missing")
-        state = torch.load(path, map_location="cpu", weights_only=False)["model_state_dict"]
+        ck, path = single_run_checkpoint(args, m, fold_idx)
+        state = ck["model_state_dict"]
+        del ck
         prefixes = (f"backbones.{m}.", f"head.pools.{m}.", f"head.encoders.{m}.")
         part = {k: v for k, v in state.items() if k.startswith(prefixes)}
         unexpected = model.load_state_dict(part, strict=False).unexpected_keys
@@ -204,7 +264,8 @@ def warm_start(model, args, fold_idx: int) -> None:
         if not part or unexpected or missing:
             raise SystemExit(f"--warm-start: {path} does not match this model "
                              f"(unexpected {unexpected[:3]}, missing {missing[:3]})")
-        print(f"    fold {fold_idx}: {m} tower from {args.single_runs[m]} ({len(part)} tensors)", flush=True)
+        source = f" via {path}" if path.startswith(HF_PREFIX) else ""
+        print(f"    fold {fold_idx}: {m} tower from {args.single_runs[m]}{source} ({len(part)} tensors)", flush=True)
 
 
 class WeightEMA:
@@ -279,10 +340,13 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    # --resample-frames / --geo-aug are training-only: select and test keep the fixed draw and plain resize
+    frame_kw = {k: True for k, on in (("resample_frames", args.resample_frames), ("geo_aug", args.geo_aug)) if on}
     train_ds = JointPatientDataset(train_samples, task, img_size=args.img_size,
                                     max_frames=args.max_frames, train=True, seed=args.seed,
                                     lesion_crop=args.lesion_crop, bg_remove_prob=args.bg_remove_prob,
-                                    input_variant=args.input_variant, offline_variants=offline_variants, **data_kw)
+                                    input_variant=args.input_variant, offline_variants=offline_variants,
+                                    **frame_kw, **data_kw)
     val_ds = JointPatientDataset(val_samples, task, img_size=args.img_size,
                                   max_frames=args.max_frames, train=False, seed=args.seed,
                                   lesion_crop=args.lesion_crop, bg_remove_prob=args.bg_remove_prob,
@@ -316,6 +380,7 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
         aux_heads=args.aux_weight > 0 or args.ogm_alpha > 0, aux_detach=args.ogm_alpha > 0,
         tower_backbones=args.tower_backbones, align_dim=ALIGN_DIM if args.align_weight > 0 else 0,
         film=args.film, hierarchical=args.loss == "hier_balanced_softmax", pool=args.pool,
+        **({"pair_views": True} if args.pair_views else {}),
     ).to(device)
     queue = AlignQueue(mods) if args.align_weight > 0 else None
     if args.frozen_towers:
@@ -419,7 +484,10 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     loss = main_loss + (args.aux_weight if args.aux_weight > 0 else 1.0) * aux_loss
                 else:
                     logits = model(images_norm, masks_dev)
-                    if fit_counts is not None:
+                    if args.pair_views:
+                        # mean over each patient's pairs, then the class-weighted mean over patients
+                        loss = main_loss = pair_views_loss(logits, labels, weight_tensor)
+                    elif fit_counts is not None:
                         loss = main_loss = hierarchical_balanced_softmax_loss(logits, labels, fit_counts)
                     else:
                         loss = main_loss = F.cross_entropy(logits if log_prior is None else logits + log_prior,
@@ -483,7 +551,8 @@ def run_fold(train_samples, val_samples, args, task: str, classes: list[str],
                     "tower_backbones": args.tower_backbones, "frozen_towers": args.frozen_towers,
                     "align_dim": ALIGN_DIM if args.align_weight > 0 else 0, "film": args.film,
                     "hierarchical": args.loss == "hier_balanced_softmax", "pool": args.pool,
-                    "ema": args.ema,
+                    "ema": args.ema, "resample_frames": args.resample_frames, "geo_aug": args.geo_aug,
+                    "pair_views": args.pair_views,
                 }, ckpt_dir / f"fold{fold_idx}_best.pt")
         if ema is not None:
             ema.restore()
@@ -599,6 +668,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pool", choices=["attention", "mean"], default="attention",
                    help="each stream's pooling over its frames: attention (default) or a plain mean over the "
                         "real frames (run tag __poolmean; experiment 87's ablation)")
+    p.add_argument("--resample-frames", action="store_true",
+                   help="training only: redraw each patient's frames on every access from torch's RNG, distinct "
+                        "frames first, repeats only to fill --max-frames (run tag __rsf; experiment 114). Default: "
+                        "the same per-patient draw every epoch; select and test always keep it")
+    p.add_argument("--geo-aug", action="store_true",
+                   help="CAD-SEL, training only: after the lesion crop and before the standard transforms, rotate each "
+                        "WLE frame by a random multiple of 90 degrees and flip each EUS frame vertically with p 0.5, "
+                        "per frame (run tag __geo; experiment 114)")
+    p.add_argument("--pair-views", action="store_true",
+                   help="two-tower, gated fusion, plain loss only: no pooling over frames; every WLE x EUS frame pair "
+                        "is fused and classified, the loss averaged over each patient's pairs before the class-"
+                        "weighted mean over patients, the softmax averaged over pairs at evaluation (run tag __p16; "
+                        "experiment 114)")
     p.add_argument("--ema", type=float, default=0.0, metavar="DECAY",
                    help="select, early-stop and checkpoint on an exponential moving average of the trainable "
                         "weights with this per-step decay, e.g. 0.99 (run tag __ema<DECAY>; weight-editing lead 4). "
@@ -627,7 +709,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="two-tower only: OGM-GE gradient modulation with this alpha (epochs 0-50)")
     p.add_argument("--warm-start", action="store_true",
                     help="two-tower only: start each tower from the finished single-modality run "
-                         "(__mod-<M>) of the same backbone, task, seed and fold in --output-dir")
+                         "(__mod-<M>) of the same backbone, task, seed and fold in --warm-start-dir")
+    p.add_argument("--warm-start-dir", type=Path, default=None,
+                    help="with --warm-start: the folder holding the single-modality runs (default: --output-dir)")
+    p.add_argument("--warm-start-from", action="append", default=[], metavar="MODALITY=hf://REPO/FOLDER",
+                    help="with --warm-start: read this modality's single-modality run from a Hugging Face folder "
+                         "holding run.json and fold<k>_best.pt, streamed into memory (never written to disk); "
+                         "{task} and {seed} are filled in, e.g. "
+                         "WLE=hf://RohanRamesh/cadsel-twotower/gutcore_wle/{task}/seed{seed}. run.json's run_name "
+                         "must be the expected single-modality run. Repeatable, one per modality")
     p.add_argument("--align-weight", type=float, default=0.0,
                     help="two-tower only: weight of a cross-modal InfoNCE loss pulling each patient's "
                          "WLE and EUS descriptors together")
@@ -763,6 +853,26 @@ def main() -> None:
                          "and fewer epochs than --epochs")
     if not 0 <= args.ema < 1:
         raise SystemExit("--ema: the decay must be in [0, 1)")
+    if args.pair_views and (len(args.mods) != 2 or args.fusion != "gated"
+                            or args.loss not in ("ce", "weighted_ce") or args.pool != "attention"
+                            or args.aux_weight > 0 or args.ogm_alpha > 0 or args.align_weight > 0 or args.film):
+        raise SystemExit("--pair-views needs a two-tower run with --fusion gated and the plain loss (--loss ce or "
+                         "weighted_ce, attention pools, no --aux-weight / --ogm-alpha / --align-weight / --film)")
+    if (args.resample_frames or args.geo_aug) and args.offline_augmentation is not None:
+        raise SystemExit("--resample-frames / --geo-aug are defined for online augmentation, not "
+                         "--offline-augmentation")
+    if args.geo_aug and args.dataset != "cadsel":
+        raise SystemExit("--geo-aug is defined for CAD-SEL's WLE and EUS frames only")
+    if (args.warm_start_dir is not None or args.warm_start_from) and not args.warm_start:
+        raise SystemExit("--warm-start-dir / --warm-start-from need --warm-start")
+    args.warm_start_dir = args.output_dir if args.warm_start_dir is None else args.warm_start_dir
+    args.warm_hf = {}
+    for item in args.warm_start_from:
+        m, sep, src = item.partition("=")
+        if not sep or m not in args.mods or not src.startswith(HF_PREFIX) or m in args.warm_hf:
+            raise SystemExit(f"--warm-start-from {item!r}: expected MODALITY=hf://REPO/FOLDER, once per modality "
+                             f"of {args.mods}")
+        args.warm_hf[m] = src[len(HF_PREFIX):].rstrip("/").format(task=args.task, seed=args.seed)
     if args.eus_backbone == args.backbone:
         args.eus_backbone = None
     if args.eus_backbone and (len(args.mods) != 2 or "EUS" not in args.mods):
@@ -814,6 +924,9 @@ def main() -> None:
         f"{'__hierbsm' if args.loss == 'hier_balanced_softmax' else ''}"
         f"{'' if args.lp_epochs == 0 else f'__lpft{args.lp_epochs}'}"
         f"{'__poolmean' if args.pool == 'mean' else ''}"
+        f"{'__rsf' if args.resample_frames else ''}"
+        f"{'__geo' if args.geo_aug else ''}"
+        f"{'__p16' if args.pair_views else ''}"
         f"{'' if args.ema == 0 else f'__ema{args.ema:g}'}"
         f"{'__paired' if args.paired_only else ''}"
         f"{'' if not args.external_test_centres else '__ext-' + _centre_tag(args.external_test_centres)}"
@@ -835,8 +948,9 @@ def main() -> None:
     args.single_runs = None
     if args.warm_start:
         head = run_name
+        # experiment 114's frame-view runs start from the plain single-modality runs
         for tag in ("__warmstart", "__frozentowers", "__keep1", f"__eus-{args.eus_backbone}",
-                    f"__align{args.align_weight:g}", "__film", "__bsm"):
+                    f"__align{args.align_weight:g}", "__film", "__bsm", "__rsf", "__geo", "__p16"):
             head = head.replace(tag, "")
         # a balanced-softmax two-tower starts from the weighted-CE single-modality runs
         head = head.replace("__loss-balanced_softmax__", "__loss-weighted_ce__")
@@ -848,9 +962,8 @@ def main() -> None:
         # each tower from the single-modality run of its own backbone
         args.single_runs = {m: f"joint_{args.tower_backbones[m]}__{head[len(prefix):]}__mod-{m}__s{seed_tail}"
                             for m in args.mods}
-        for name in args.single_runs.values():
-            path = args.output_dir / f"{name}.json"
-            single = json.loads(path.read_text()) if path.exists() else None
+        for m, name in args.single_runs.items():
+            single = single_run_json(args, m, name)
             if single is None or single["folds_done"] != single["n_splits"]:
                 raise SystemExit(f"--warm-start: finished single-modality run {name} not found")
             if single.get("external_test_centres") != args.external_test_centres:
@@ -924,6 +1037,9 @@ def main() -> None:
             "lesion_crop": args.lesion_crop, "bg_remove_prob": args.bg_remove_prob,
             "input_variant": args.input_variant, "aux_weight": args.aux_weight, "ogm_alpha": args.ogm_alpha,
             "warm_start_from": args.single_runs,
+            "warm_start_sources": ({m: (HF_PREFIX + args.warm_hf[m] if m in args.warm_hf else str(args.warm_start_dir))
+                                    for m in args.mods} if args.warm_start else None),
+            "resample_frames": args.resample_frames, "geo_aug": args.geo_aug, "pair_views": args.pair_views,
             "eus_backbone": args.eus_backbone, "tower_backbones": args.tower_backbones,
             "frozen_towers": args.frozen_towers, "align_weight": args.align_weight, "film": args.film,
             "lp_epochs": args.lp_epochs, "pool": args.pool, "ema": args.ema,
