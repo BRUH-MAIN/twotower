@@ -1,0 +1,17 @@
+source,task,population,arm,reference,n,changed,changed_rate,fixed,broken,both_wrong,logloss_delta_unchanged,lo,hi,logloss_delta_changed
+frozen,binary,eus,pool_sel,wle_cal,421,5,0.01188,2,3,0,-0.01634,-0.0344,-0.00175,-0.0974
+frozen,binary,eus,correction,wle_cal,421,15,0.03563,7,8,0,-0.01469,-0.03002,-0.00111,-0.07808
+frozen,binary,eus,linear_w,wle_cal,421,5,0.01188,2,3,0,-0.01642,-0.03464,-0.00165,-0.09821
+frozen,binary,eus,log_w,wle_cal,421,6,0.01425,3,3,0,-0.00503,-0.01249,0.00199,-0.04472
+frozen,binary,eus_rectum,pool_sel,wle_cal,361,5,0.01385,2,3,0,-0.00991,-0.02931,0.00569,-0.0974
+frozen,binary,eus_rectum,correction,wle_cal,361,12,0.03324,5,7,0,-0.00292,-0.01639,0.01102,0.03857
+frozen,binary,eus_rectum,linear_w,wle_cal,361,5,0.01385,2,3,0,-0.00919,-0.02889,0.00643,-0.09821
+frozen,binary,eus_rectum,log_w,wle_cal,361,6,0.01662,3,3,0,-0.00493,-0.01085,0.00114,-0.04472
+frozen,subtype,eus,pool_sel,wle_cal,421,6,0.01425,3,2,1,-0.01837,-0.03614,-0.0034,0.07332
+frozen,subtype,eus,correction,wle_cal,421,15,0.03563,6,5,4,-0.02792,-0.04686,-0.00965,-0.07939
+frozen,subtype,eus,linear_w,wle_cal,421,6,0.01425,3,1,2,-0.01897,-0.03693,-0.00346,-0.09297
+frozen,subtype,eus,log_w,wle_cal,421,5,0.01188,3,1,1,-0.01371,-0.02907,0.00059,0.04896
+frozen,subtype,eus_rectum,pool_sel,wle_cal,361,2,0.00554,1,1,0,-0.00547,-0.02421,0.0101,0.20469
+frozen,subtype,eus_rectum,correction,wle_cal,361,9,0.02493,4,4,1,0.00484,-0.01433,0.02319,0.03954
+frozen,subtype,eus_rectum,linear_w,wle_cal,361,3,0.00831,1,1,1,-0.00236,-0.02192,0.01379,-0.03239
+frozen,subtype,eus_rectum,log_w,wle_cal,361,2,0.00554,2,0,0,-0.00757,-0.02247,0.00594,-0.33018

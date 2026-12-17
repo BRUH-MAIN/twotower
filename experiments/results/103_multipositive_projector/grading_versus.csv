@@ -1,0 +1,13 @@
+population,metric,arm,reference,n,score,ref_score,delta,lo,hi,p,p_holm
+net,g2_ap,multipos,same_patient,455,0.15999,0.15014,0.00985,-0.04398,0.05675,0.62369,1.0
+net,g2_ap,set,same_patient,455,0.15521,0.15014,0.00506,-0.04304,0.05464,0.7996,1.0
+net,g2_ap,supcon,same_patient,455,0.15933,0.15014,0.00919,-0.04624,0.06192,0.67066,1.0
+net,g2_recall_at_spec90,multipos,same_patient,455,0.23485,0.18182,0.05303,-0.00758,0.12121,0.09395,0.18791
+net,g2_recall_at_spec90,set,same_patient,455,0.18939,0.18182,0.00758,-0.03788,0.05303,0.83558,0.83558
+net,g2_recall_at_spec90,supcon,same_patient,455,0.23485,0.18182,0.05303,0.00758,0.10606,0.04298,0.12894
+net_rectal,g2_ap,multipos,same_patient,454,0.16008,0.15016,0.00992,-0.04131,0.05361,0.62669,1.0
+net_rectal,g2_ap,set,same_patient,454,0.15523,0.15016,0.00508,-0.03965,0.05555,0.8086,1.0
+net_rectal,g2_ap,supcon,same_patient,454,0.15938,0.15016,0.00922,-0.04563,0.06168,0.66067,1.0
+net_rectal,g2_recall_at_spec90,multipos,same_patient,454,0.23485,0.18182,0.05303,-0.00758,0.11364,0.09195,0.18391
+net_rectal,g2_recall_at_spec90,set,same_patient,454,0.18939,0.18182,0.00758,-0.03788,0.05303,0.85457,0.85457
+net_rectal,g2_recall_at_spec90,supcon,same_patient,454,0.23485,0.18182,0.05303,0.00758,0.10606,0.03298,0.09895

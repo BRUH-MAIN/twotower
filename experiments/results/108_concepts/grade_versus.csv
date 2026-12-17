@@ -1,0 +1,17 @@
+population,metric,arm,reference,score,ref_score,delta,lo,hi,p,p_holm
+net,within_band_auroc,hc_wle_c,hc_wle,0.63575,0.60927,0.02648,-0.01441,0.06635,0.2049,0.4098
+net,within_band_auroc,c_only,crl_only,0.64397,0.63636,0.00761,-0.05533,0.07118,0.78561,0.78561
+net,recall_lt1cm_at_spec90,hc_wle_c,hc_wle,0.13978,0.12903,0.01075,-0.0342,0.05955,0.7936,0.7936
+net,recall_lt1cm_at_spec90,c_only,crl_only,0.2043,0.09677,0.10753,0.02299,0.20988,0.01499,0.02999
+net,auroc,hc_wle_c,hc_wle,0.65821,0.62436,0.03384,-6e-05,0.06725,0.05197,0.10395
+net,auroc,c_only,crl_only,0.679,0.667,0.012,-0.03506,0.0605,0.63368,0.63368
+net,ap,hc_wle_c,hc_wle,0.17721,0.13538,0.04183,0.01039,0.0958,0.01,0.01999
+net,ap,c_only,crl_only,0.19465,0.18401,0.01064,-0.04837,0.07654,0.62669,0.62669
+net_rectal,within_band_auroc,hc_wle_c,hc_wle,0.63642,0.60909,0.02733,-0.01452,0.06793,0.17991,0.35982
+net_rectal,within_band_auroc,c_only,crl_only,0.64371,0.63564,0.00807,-0.05459,0.07051,0.76462,0.76462
+net_rectal,recall_lt1cm_at_spec90,hc_wle_c,hc_wle,0.13978,0.12903,0.01075,-0.03451,0.06065,0.7996,0.7996
+net_rectal,recall_lt1cm_at_spec90,c_only,crl_only,0.2043,0.09677,0.10753,0.02222,0.21505,0.01199,0.02399
+net_rectal,auroc,hc_wle_c,hc_wle,0.65859,0.62417,0.03442,-0.00034,0.06747,0.05497,0.10995
+net_rectal,auroc,c_only,crl_only,0.67871,0.66635,0.01236,-0.03592,0.06208,0.5947,0.5947
+net_rectal,ap,hc_wle_c,hc_wle,0.1775,0.13549,0.04201,0.0105,0.09442,0.009,0.01799
+net_rectal,ap,c_only,crl_only,0.19472,0.18402,0.01069,-0.04678,0.07341,0.63768,0.63768

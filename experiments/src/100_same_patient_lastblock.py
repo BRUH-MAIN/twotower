@@ -158,7 +158,7 @@ def tokens(ram=False):
     arr = np.load(TOKENS.with_suffix(".npy"), mmap_mode="r")
     if ram:
         t0 = time.time()
-        arr = np.ascontiguousarray(arr)
+        arr = np.array(arr)                           # a real copy (ascontiguousarray returns a contiguous memmap)
         print(f"tokens in RAM: {arr.shape} ({arr.nbytes / 2**30:.1f} GiB, {time.time() - t0:.0f}s)", flush=True)
     return arr
 

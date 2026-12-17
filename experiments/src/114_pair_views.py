@@ -22,7 +22,10 @@ to one vector and fuses once.
 2. ``finetuned``: 34 fine-tuned, binary task, GutCore WLE + USFM EUS two-tower warm-started from the plain
    single-modality runs: base (51 ``mixed_usfm_vitb16``), rsf (``--resample-frames``), rsf_geo (+ ``--geo-aug``),
    rsf_p16 (+ ``--pair-views``). Contrasts rsf vs base, rsf_geo vs rsf, rsf_p16 vs rsf. The warm-started towers
-   were trained with the old fixed frames, so this tests the two-tower stage only.
+   were trained with the old fixed frames, so this tests the two-tower stage only. Trained on the cluster (user,
+   after Phase A: "conduct the experiments there"; Jupyter job on the master node's RTX 6000 Ada, where the base
+   was trained), warm-started from the base's own single-modality runs (runs_gc), plus the base at seed 42 rerun
+   with this code as a run-to-run yardstick (``logs/round114/run_round114.py``).
 
 Both: nested patient-level 5-fold CV, 20% inner select split, 3-seed ensembles, paired patient bootstrap, Holm
 over the contrasts per task x population x metric (63's ``compare``); all patients, patients with EUS, rectal
@@ -259,8 +262,10 @@ FT_ARMS = {"base": "mixed_usfm_vitb16", "rsf": "mixed_usfm_vitb16_rsf", "rsf_geo
 FT_CONTRASTS = [("rsf", "base"), ("rsf_geo", "rsf"), ("rsf_p16", "rsf")]
 RUN_DIRS = (screen.PROJECT_ROOT / "experiments/results/joint_fusion_runs",
             screen.PROJECT_ROOT / "experiments/results/cluster_runs")          # base: trained on the cluster
-LAPTOP_BASE_RUNS = screen.PROJECT_ROOT / "experiments/results/joint_fusion_runs_laptop"
-LAPTOP_BASE_41 = OUT / "finetuned" / "laptop_base_41"                        # 41 --out-dir for the retrain
+# base seed 42 retrained with the 114 code on the same cluster node type (round 114, runs_114_base): its run JSON
+# and 41 predictions share the original base run name, so they live in their own folders, never next to it
+RERUN_BASE_RUNS = screen.PROJECT_ROOT / "experiments/results/cluster_runs_114_base"
+RERUN_BASE_41 = OUT / "finetuned" / "base_rerun_41"                          # its 41 predictions (oof/)
 VIEW_POPS = {"fused": ("all", "eus", "rectum"), "wle_only": ("all", "eus", "rectum"), "eus_only": ("eus", "rectum")}
 
 
@@ -350,17 +355,17 @@ def finetuned() -> None:
     screen.write_csv(out / "per_seed.csv", per_seed)
     screen.write_csv(out / "epochs.csv", epochs)
 
-    # base seed 42 retrained on this laptop vs the cluster's (hardware check), if it exists
+    # base seed 42 rerun (114 code, same node type) vs the original base s42: run-to-run variation, if it exists
     name42 = names[("base", 42)]
-    lap = LAPTOP_BASE_41 / "oof" / f"{name42}.npz"
+    lap = RERUN_BASE_41 / "oof" / f"{name42}.npz"
     if lap.exists():
         with np.load(lap) as d:
             order = np.argsort(d["patient_key"])
-            laptop = {k: d[k][order] for k in d.files}
-        print(f"41 vs recorded, laptop base s42: max |bal - recorded| = "
-              f"{recorded_check(name42, laptop, (LAPTOP_BASE_RUNS,)):.6f}", flush=True)
+            rerun = {k: d[k][order] for k in d.files}
+        print(f"41 vs recorded, base s42 rerun: max |bal - recorded| = "
+              f"{recorded_check(name42, rerun, (RERUN_BASE_RUNS,)):.6f}", flush=True)
         cluster = base[42]
-        assert np.array_equal(laptop["patient_key"], cluster["patient_key"])
+        assert np.array_equal(rerun["patient_key"], cluster["patient_key"])
         rows = []
         for view, pops in VIEW_POPS.items():
             for pop in pops:
@@ -368,19 +373,19 @@ def finetuned() -> None:
                 if view == "eus_only":
                     m &= cluster["paired"]
                 y = cluster["y"][m]
-                a, b = laptop[f"probs_{view}"][m], cluster[f"probs_{view}"][m]
+                a, b = rerun[f"probs_{view}"][m], cluster[f"probs_{view}"][m]
                 idx = e44.boot_indices(y, np.random.default_rng(0))
                 da, alo, ahi, pa = e49.delta(e49.boot_auroc(y, a[:, 0], idx), e49.boot_auroc(y, b[:, 0], idx))
                 db, blo, bhi, pb = e49.delta(e49.boot_bal(y, a.argmax(1), idx, 2), e49.boot_bal(y, b.argmax(1), idx, 2))
                 rows.append({"view": view, "population": pop, "n": int(m.sum()),
-                             "auroc_laptop": e44.auroc(y, a), "auroc_cluster": e44.auroc(y, b), "delta_auroc": da,
+                             "auroc_rerun": e44.auroc(y, a), "auroc_original": e44.auroc(y, b), "delta_auroc": da,
                              "auroc_lo": alo, "auroc_hi": ahi, "p_auroc": pa,
-                             "bal_laptop": e44.bal_acc(y, a.argmax(1), 2), "bal_cluster": e44.bal_acc(y, b.argmax(1), 2),
+                             "bal_rerun": e44.bal_acc(y, a.argmax(1), 2), "bal_original": e44.bal_acc(y, b.argmax(1), 2),
                              "delta_bal": db, "bal_lo": blo, "bal_hi": bhi, "p_bal": pb,
                              "max_abs_dprob": float(np.abs(a - b).max())})
-        screen.write_csv(out / "laptop_vs_cluster_base_s42.csv", rows)
-        lj, cj = run_json(name42, (LAPTOP_BASE_RUNS,)), run_json(name42)
-        print("laptop vs cluster base s42 epochs (best/run): "
+        screen.write_csv(out / "base_rerun_vs_original_s42.csv", rows)
+        lj, cj = run_json(name42, (RERUN_BASE_RUNS,)), run_json(name42)
+        print("base s42 rerun vs original epochs (best/run): "
               f"{[(f['best']['epoch'], len(f['history'])) for f in lj['folds']]} vs "
               f"{[(f['best']['epoch'], len(f['history'])) for f in cj['folds']]}", flush=True)
     print(f"114 finetuned: wrote {out}", flush=True)

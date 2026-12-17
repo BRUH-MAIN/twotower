@@ -1,0 +1,4 @@
+view,frames,missing,donor_patients,max_frames_per_donor_patient,same_class,same_centre,same_location
+swap_sc,2817,0,377,100,1.0,0.0,0.99929
+swap_oc,2817,0,282,468,0.0,0.98296,0.96983
+same_pt,2760,57,584,14,1.0,1.0,1.0

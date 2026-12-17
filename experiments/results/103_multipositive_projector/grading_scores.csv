@@ -1,0 +1,11 @@
+population,arm,n,n_g2,g2_ap,g2_recall_at_spec90,g1_specificity
+net,identity,455,44,0.16101,0.2197,0.87591
+net,same_patient,455,44,0.15014,0.18182,0.8897
+net,multipos,455,44,0.15999,0.23485,0.88646
+net,set,455,44,0.15521,0.18939,0.87916
+net,supcon,455,44,0.15933,0.23485,0.87186
+net_rectal,identity,454,44,0.16121,0.2197,0.87561
+net_rectal,same_patient,454,44,0.15016,0.18182,0.88943
+net_rectal,multipos,454,44,0.16008,0.23485,0.88618
+net_rectal,set,454,44,0.15523,0.18939,0.87886
+net_rectal,supcon,454,44,0.15938,0.23485,0.87154

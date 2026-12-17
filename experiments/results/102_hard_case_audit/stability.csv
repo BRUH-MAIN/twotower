@@ -1,0 +1,9 @@
+task,seed_a,seed_b,n_a,n_b,jaccard
+binary,42,123,51,65,0.34884
+binary,42,7,51,58,0.37975
+binary,123,7,65,58,0.32258
+binary,all3,,21,48,
+subtype,42,123,161,158,0.34034
+subtype,42,7,161,195,0.35878
+subtype,123,7,158,195,0.33208
+subtype,all3,,61,141,
