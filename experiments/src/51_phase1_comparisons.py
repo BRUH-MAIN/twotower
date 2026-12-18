@@ -146,6 +146,9 @@ CONDITIONS["mixed_usfm_vitb16_ema"] = (
 for _cond, _tags in (("rsf", "__rsf"), ("rsf_geo", "__rsf__geo"), ("rsf_p16", "__rsf__p16")):
     CONDITIONS[f"mixed_usfm_vitb16_{_cond}"] = (
         rf"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2{_tags}__eus-usfm_vitb16__warmstart__keep1$")
+# TUSA as the EUS tower (experiment 116, Claude 2026-12-18): GutCore WLE + TUSA EUS (34 --eus-backbone tusa_swin),
+# warm-started from the GutCore WLE and TUSA EUS-only runs (TUSA EUS only is eus_model with backbone tusa_swin)
+CONDITIONS["mixed_tusa_swin"] = r"^freeze-\w+__fusion-gated__.*__lesioncrop__nested0\.2__eus-tusa_swin__warmstart__keep1$"
 # frame-level cross-attention fusion (34 --fusion xattn; experiment 60's best screened method)
 for _bb in ("usfm_vitb16",):
     CONDITIONS[f"mixed_{_bb}_xattn"] = rf"^freeze-\w+__fusion-xattn__.*__lesioncrop__nested0\.2__eus-{_bb}__warmstart__keep1$"

@@ -16,6 +16,8 @@ patient descriptor.
 
 The ultrasound towers (``US_TOWERS``) are timm ViTs loaded from the authors'
 released checkpoints, which must be downloaded into ``CADSEL_US_WEIGHTS``.
+``tusa_swin`` (TUSA's MONAI Swin encoder, experiment 116) loads its checkpoint
+from ``CADSEL_TUSA_WEIGHTS`` or ``CADSEL_US_WEIGHTS`` (see ``_build_tusa_tower``).
 """
 
 from __future__ import annotations
@@ -58,6 +60,9 @@ TOWERS = {
     "usfmae_vitb16": (768, "imagenet"),
     "usfm_vitb16": (768, "imagenet"),
     "tinyusfm": (192, "imagenet"),
+    # TUSA's Swin encoder + 256-d latent head (experiment 116): fed 34's ImageNet-normalised 224 px frames like
+    # every tower, it converts them to its own 128 px grayscale input inside (see _TusaTower)
+    "tusa_swin": (256, "imagenet"),
     # GI-endoscopy-pretrained (see _build_gutcore_tower), its own channel stats
     "gutcore_vitl14": (1024, "gutcore"),
     # DINOv2 ViT-L/14, ImageNet normalisation (see _build_dinov2_tower): the released weights and
@@ -92,6 +97,12 @@ US_TOWERS = {
                  "TinyUSFM, IEEE JBHI 2026 (Apache-2.0); github.com/MacDunno/TinyUSFM"),
 }
 US_WEIGHTS_DIR = Path(os.environ.get("CADSEL_US_WEIGHTS", PROJECT_ROOT / "weights" / "ultrasound"))
+# tusa_swin: TUSA's original PyTorch checkpoint, CADSEL_TUSA_WEIGHTS or this file in CADSEL_US_WEIGHTS (never committed)
+TUSA_FILE = "tusa_unet.pt"
+TUSA_SHA256 = "079096570a0795e8f22b148f65c5bfd588411f5e3576a5895e7249fd80f2ef95"
+TUSA_SOURCE = ("TUSA, Grutman et al., arXiv 2602.01444 (GPL-3.0 weights); github.com/talg2324/tusa, unet.pt, "
+               "mirrored at huggingface.co/zeahub/ultrapips-tusa")
+TUSA_SIZE = 128
 
 
 def _freeze_all_but(model: nn.Module, trainable_modules: list[nn.Module]) -> None:
@@ -227,6 +238,62 @@ def _build_us_tower(backbone: str, unfreeze_last_n: int) -> tuple[nn.Module, lis
     return model, [*model.blocks[-unfreeze_last_n:], model.fc_norm]
 
 
+class _TusaTower(nn.Module):
+    """TUSA's encoder as a tower (experiment 116, Claude 2026-12-18). 34 feeds 224 px frames normalised with
+    ImageNet statistics; TUSA was trained on 128 px grayscale in [-1, 1]. So the tower undoes the normalisation,
+    resizes to 128 px with antialiasing, converts to grayscale (ITU-R 601 weights, as 67's frozen screen did) and
+    scales to [-1, 1]; the descriptor is TUSA's 256-d latent (deepest Swin stage -> Linear-BN-ReLU-Linear). The
+    latent head's BatchNorm stays in eval mode in training, so its running statistics stay as pretrained (its
+    weights may train)."""
+
+    def __init__(self, vit: nn.Module, head: nn.Sequential) -> None:
+        super().__init__()
+        self.vit, self.head = vit, head
+        self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("luma", torch.tensor((0.299, 0.587, 0.114)).view(1, 3, 1, 1), persistent=False)
+
+    def train(self, mode: bool = True) -> "_TusaTower":
+        super().train(mode)
+        self.head[1].eval()
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rgb = (x.float() * self.std + self.mean).clamp(0, 1)
+        rgb = F.interpolate(rgb, size=(TUSA_SIZE, TUSA_SIZE), mode="bilinear", align_corners=False, antialias=True)
+        gray = ((rgb * self.luma).sum(dim=1, keepdim=True) - 0.5) / 0.5
+        deepest = self.vit(gray, True)[-1]
+        return self.head(deepest.float().flatten(1))
+
+
+def _build_tusa_tower() -> tuple[nn.Module, list[nn.Module]]:
+    """TUSA (``TUSA_SOURCE``): MONAI's SwinUNETR-v2 encoder (feature 36, depths 2-3-4-5, patch 2, window 7) and
+    its latent head, built as experiment 67's ``tusa_encoder`` did; the decoder is not built. Checkpoint from
+    ``CADSEL_TUSA_WEIGHTS``, else ``TUSA_FILE`` in ``CADSEL_US_WEIGHTS``; SHA-256 checked, strict loads.
+    ``'partial'`` trains the last stage (``layers4``, its v2 conv block ``layers4c``) and the latent head."""
+    from monai.networks.nets.swin_unetr import MERGING_MODE, SwinTransformer
+
+    path = Path(os.environ.get("CADSEL_TUSA_WEIGHTS") or US_WEIGHTS_DIR / TUSA_FILE)
+    if not path.is_file():
+        raise SystemExit(f"tusa_swin: {path} missing: download {TUSA_SOURCE}, then set CADSEL_TUSA_WEIGHTS "
+                         f"or save it as {TUSA_FILE} in CADSEL_US_WEIGHTS")
+    digest = _sha256(str(path.resolve()))
+    if digest != TUSA_SHA256:
+        raise SystemExit(f"tusa_swin: {path} has sha256 {digest}, expected TUSA's unet.pt {TUSA_SHA256}")
+    vit = SwinTransformer(in_chans=1, embed_dim=36, window_size=(7, 7), patch_size=(2, 2), depths=(2, 3, 4, 5),
+                          num_heads=(3, 6, 12, 24), mlp_ratio=4.0, qkv_bias=True, drop_rate=0.0, attn_drop_rate=0.0,
+                          drop_path_rate=0.0, norm_layer=nn.LayerNorm, patch_norm=False, use_checkpoint=False,
+                          spatial_dims=2, downsample=MERGING_MODE["merging"], use_v2=True)
+    head = nn.Sequential(nn.Linear(36 * 16 * (TUSA_SIZE // 32) ** 2, 256), nn.BatchNorm1d(256), nn.ReLU(),
+                         nn.Linear(256, 256))
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    vit.load_state_dict({k.removeprefix("swinViT."): v for k, v in state.items() if k.startswith("swinViT.")},
+                        strict=True)
+    head.load_state_dict({k.removeprefix("latent."): v for k, v in state.items() if k.startswith("latent.")},
+                         strict=True)
+    return _TusaTower(vit, head), [vit.layers4, vit.layers4c, head]
+
+
 def _build_gutcore_tower(unfreeze_last_n: int) -> tuple[nn.Module, list[nn.Module]]:
     """GutCore ViT-L/14 (Kim et al., medRxiv 2026, doi:10.64898/2026.07.01.26356993;
     PolyForm Noncommercial 1.0.0): a DINOv3-style ViT pretrained on 5.6M GI
@@ -327,6 +394,8 @@ def build_tower(backbone: str = "efficientnet_b0", freeze: str = "partial",
         model, partial = _build_us_tower(backbone, unfreeze_last_n)
     elif backbone == "gutcore_vitl14":
         model, partial = _build_gutcore_tower(unfreeze_last_n)
+    elif backbone == "tusa_swin":
+        model, partial = _build_tusa_tower()
     elif backbone in DINOV2_TOWERS:
         model, partial = _build_dinov2_tower(backbone, unfreeze_last_n)
     else:

@@ -11,6 +11,8 @@ openpyxl==3.1.5
 PyYAML==6.0.3
 transformers==5.15.1
 timm==1.0.31
+monai==1.6.2         # tusa_swin (experiment 116), 67's EchoCare / TUSA
+einops==0.8.2
 huggingface_hub==1.28.0
 safetensors==0.8.0
 opencv-python==5.0.0.93

@@ -16,6 +16,10 @@ pyyaml>=6.0
 # USFM / GutCore / DINOv2 built through timm
 transformers>=4.56
 timm>=1.0
+# TUSA EUS tower (tusa_swin, experiment 116) and 67's EchoCare / TUSA screen: MONAI's Swin encoder.
+# monai 1.4.0 runs on torch 2.3 (the cluster, installed with --no-deps); the laptops use 1.6.2
+monai>=1.4
+einops>=0.8
 
 # Track B (YOLO11 detection, experiments 28-31) only. AGPL-3.0 licensed; see FINDINGS.md's YOLO
 # section for the licence caveat before using it beyond local research.
