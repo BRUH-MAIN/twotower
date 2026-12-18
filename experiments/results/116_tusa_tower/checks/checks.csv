@@ -1,0 +1,8 @@
+check,what,same_state,same_trainable,max_abs_diff_fp32,max_abs_diff_autocast,pass,n_frames,median,mean,p05,min,frac_ge_0.98,bn_eval_in_train,running_stat_buffers,bn_stats_unchanged,trainable_eq_intended,n_trainable,grads_outside_intended,changed_outside_intended,tower_params_without_grad,tower_params_unchanged,head_params_without_grad
+identity,usfm_vitb16,True,True,0.0,0.0,True,,,,,,,,,,,,,,,,
+identity,gutcore_vitl14,True,True,0.0,0.0,True,,,,,,,,,,,,,,,,
+identity,two-tower gutcore_vitl14 + usfm_vitb16,True,True,0.0,0.0,True,,,,,,,,,,,,,,,,
+cosine,via224_34,,,,,True,2095,0.9998941421508789,0.9998461604118347,0.999570107460022,0.9969544410705566,1.0,,,,,,,,,,
+cosine,direct128_67,,,,,True,2095,0.9999997615814209,0.9999997615814209,0.9999995827674866,0.9999991655349731,1.0,,,,,,,,,,
+bn_grads,eus_only tusa_swin,,,,,True,,,,,,,True,head.1.running_mean;head.1.running_var,True,True,86,0,0,0,0,0
+bn_grads,two-tower gutcore_vitl14 + tusa_swin,,,,,True,,,,,,,True,head.1.running_mean;head.1.running_var,True,True,164,0,0,0,0,0
